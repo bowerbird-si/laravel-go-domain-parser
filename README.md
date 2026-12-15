@@ -56,7 +56,7 @@ Follows [jeremykendall/php-domain-parser](https://github.com/jeremykendall/php-d
 
 | Parity level | Abilities | Covered | Diverged | Planned | PHP fixtures | Last verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| core | 34 | 30 | 4 | 0 | 166 | 2026-12-15 |
+| core | 36 | 32 | 4 | 0 | 166 | 2026-12-15 |
 
 Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/laravel-go-domain-parser/blob/main/parity.toml), with the tests that cover it or the reason it differs.
 <!-- /kit:parity -->

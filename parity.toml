@@ -13,7 +13,7 @@ url = "https://github.com/jeremykendall/php-domain-parser"
 # The fixtures come from their owner, the Rust port of jeremykendall/php-domain-parser.
 # `scripts/kit parity sync` copies them into `path`; ability ids are shared.
 count = 166
-source = "github.com/bowerbird-si/laravel-rust-domain-parser@a1a80588f1fa1a5662e019443459b5c80a50ea67:conformance/fixtures"
+source = "github.com/bowerbird-si/laravel-rust-domain-parser@b2e89973c64ded22e04bec08974feb71cd681602:conformance/fixtures"
 path = "testdata/conformance"
 
 [parity]
@@ -356,6 +356,16 @@ tests = [
 ]
 
 [[ability]]
+id = "tlds.parse"
+upstream = "TopLevelDomains::parse($content)"
+status = "covered"
+tests = [
+  "tlds_test.go::TestTopLevelDomainsParsing",
+  "conformance_test.go::TestConformanceTopLevelDomains",
+  "testdata/conformance/tlds.json#tlds-metadata-custom",
+]
+
+[[ability]]
 id = "tlds.metadata_and_iteration"
 upstream = "TopLevelDomains::version(), lastUpdated(), count(), isEmpty(), getIterator()"
 status = "covered"
@@ -399,6 +409,16 @@ tests = [
   "testdata/conformance/storage.json#storage-rules-http-404-fails",
   "testdata/conformance/storage.json#storage-tlds-cache-miss-then-hit",
   "testdata/conformance/storage.json#storage-tlds-http-503-fails",
+]
+
+[[ability]]
+id = "storage.factory"
+upstream = "PsrStorageFactory::createPublicSuffixListStorage($cachePrefix, $cacheTtl), createTopLevelDomainListStorage($cachePrefix, $cacheTtl)"
+status = "covered"
+tests = [
+  "storage_test.go::TestRulesStorageFetchCacheAndPurgeCorrupt",
+  "storage_test.go::TestTopLevelDomainsStorageAndSecurityChecks",
+  "storage_test.go::TestStorageSecurityHardening",
 ]
 
 # --- Error hierarchy and PHP-only hooks ---
