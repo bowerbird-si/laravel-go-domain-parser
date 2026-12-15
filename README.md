@@ -80,11 +80,11 @@ See the [guide](docs/index.md) for configuration, validation rules, cookbook rec
 <!-- kit:compatibility -->
 | Module | Framework | Lowest supported | Latest tested | Go |
 | --- | --- | --- | --- | --- |
-| `github.com/bowerbird-si/laravel-go-domain-parser` | none | — | — | 1.27 |
+| `github.com/bowerbird-si/laravel-go-domain-parser` | `go.laravel.com` v0.3.0 | v0.3.0 | v0.3.0 | 1.27 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-28 tests · 166 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
+33 tests · 166 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
