@@ -1,0 +1,2 @@
+go test fuzz v1
+string("b%C3%A9b%C3%A9.be")

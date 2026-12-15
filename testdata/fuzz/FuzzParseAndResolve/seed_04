@@ -1,0 +1,2 @@
+go test fuzz v1
+string("www.食狮.公司.cn")

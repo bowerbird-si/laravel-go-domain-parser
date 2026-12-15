@@ -1,0 +1,2 @@
+go test fuzz v1
+string("evil%00.example.com")

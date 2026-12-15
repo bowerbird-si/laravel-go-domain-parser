@@ -1,0 +1,2 @@
+go test fuzz v1
+string("// ===BEGIN ICANN DOMAINS===\ncom\nco.uk\n*.ck\n!www.ck\n// ===END ICANN DOMAINS===\n// ===BEGIN PRIVATE DOMAINS===\ngithub.io\n*.r.appspot.com\n// ===END PRIVATE DOMAINS===\n")

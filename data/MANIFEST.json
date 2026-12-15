@@ -1,0 +1,28 @@
+{
+  "synced_at": "2026-12-15T09:08:39Z",
+  "public_suffix_list": {
+    "file": "data/public_suffix_list.dat",
+    "source_url": "https://publicsuffix.org/list/public_suffix_list.dat",
+    "license": "MPL-2.0",
+    "version": "2026-12-13_18-26-49_UTC",
+    "commit": "52389f110536e0a394bb64e93ed532183506f2da",
+    "bytes": 352550,
+    "sha256": "be3c5efd9195a1085de3e1520363d0bce8908752a69790d561fd90a7833f78c6"
+  },
+  "iana_tlds": {
+    "file": "data/tlds-alpha-by-domain.txt",
+    "source_url": "https://data.iana.org/TLD/tlds-alpha-by-domain.txt",
+    "license": "CC0-1.0",
+    "version": "2026121500",
+    "last_updated": "Tue Dec 15 07:07:01 2026 UTC",
+    "bytes": 9512,
+    "sha256": "90062bf6df69a5c93d86ce2bb8ee588fb03f12168b2f10da0501e875149fbed0"
+  },
+  "psl_test_vectors": {
+    "file": "testdata/test_psl.txt",
+    "source_url": "https://raw.githubusercontent.com/publicsuffix/list/main/tests/test_psl.txt",
+    "license": "CC0-1.0",
+    "bytes": 4308,
+    "sha256": "8f50ad958916d6a8f79fba2363501475571acce752757f9126fe9d2f17dd920d"
+  }
+}

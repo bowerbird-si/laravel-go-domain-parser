@@ -5,37 +5,419 @@ schema = 1
 [upstream]
 package = "jeremykendall/php-domain-parser"
 version = "6.5.0"
-commit = "9d0563250b60bced0b38a0d631563bfe2905cfe6"     # the full commit SHA of that release
+commit = "9d0563250b60bced0b38a0d631563bfe2905cfe6"
 license = "MIT"
 url = "https://github.com/jeremykendall/php-domain-parser"
 
-[environment]
-# The normative PHP environment, pinned by digest. Fixtures generated elsewhere are not committed.
-image = "dunglas/frankenphp:1.13.1-php8.4-bookworm@sha256:433c1d21d37e256069cd65fbb475cc0d2f75240e49a20584712bbe155b033814"
-php = "8.4"
-
-[environment.packages]
-"jeremykendall/php-domain-parser" = "6.5.0"
-
-[regenerate]
-setup = "install-php-extensions @composer >/dev/null"
-command = "conformance/generate.sh"
-outputs = ["conformance/fixtures"]
-
 [fixtures]
-count = 0
-source = "self"
+# The fixtures come from their owner, the Rust port of jeremykendall/php-domain-parser.
+# `scripts/kit parity sync` copies them into `path`; ability ids are shared.
+count = 166
+source = "github.com/bowerbird-si/laravel-rust-domain-parser@a1a80588f1fa1a5662e019443459b5c80a50ea67:conformance/fixtures"
+path = "testdata/conformance"
 
 [parity]
-level = "partial"
+level = "full"
 verified = 2026-12-15
 
-# One row per upstream ability, all `planned` at first. Mark at least one row core = true.
-# A covered ability names specific tests or cases, for example:
-# tests = ["tests/limit.rs::multibyte_ellipsis", "conformance/cases/str.json#limit-multibyte"]
-# See the php-parity skill.
+# --- Domain and RegisteredName value objects ---
+
 [[ability]]
-id = "example"
-upstream = "Replace with the first ability of jeremykendall/php-domain-parser"
-status = "planned"
+id = "domain.from_idna2008"
+upstream = "Domain::fromIDNA2008($domain)"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformanceDomain",
+  "testdata/conformance/domain.json#domain-idna2008-simple",
+  "testdata/conformance/domain.json#domain-idna2008-unicode-cjk",
+  "testdata/conformance/domain.json#domain-idna2008-deviation-eszett",
+  "testdata/conformance/domain.json#domain-idna2008-rejects-ipv4",
+]
+
+[[ability]]
+id = "domain.from_idna2003"
+upstream = "Domain::fromIDNA2003($domain)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceDomain",
+  "testdata/conformance/domain.json#domain-idna2003-deviation-eszett",
+]
+
+[[ability]]
+id = "registered_name.constructors"
+upstream = "RegisteredName::fromIDNA2008($domain), RegisteredName::fromIDNA2003($domain)"
+status = "covered"
+tests = [
+  "conformance_test.go::TestConformanceDomain",
+  "testdata/conformance/domain.json#registered-name-accepts-ipv4",
+  "testdata/conformance/domain.json#registered-name-idna2003-eszett",
+]
+
+[[ability]]
+id = "domain.value_and_string"
+upstream = "DomainName::value(), toString(), count(), isAscii(), jsonSerialize()"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceDomain",
+  "testdata/conformance/domain.json#domain-idna2008-null",
+  "testdata/conformance/domain.json#domain-idna2008-empty-root",
+]
+
+[[ability]]
+id = "domain.labels_and_keys"
+upstream = "DomainName::labels(), label($key), keys(?$label), getIterator()"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceDomain",
+  "testdata/conformance/domain.json#domain-label-and-keys",
+]
+
+[[ability]]
+id = "domain.idna_conversion"
+upstream = "DomainName::toAscii(), DomainName::toUnicode()"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceDomain",
+  "testdata/conformance/domain.json#domain-idna2008-punycode-cjk",
+  "testdata/conformance/domain.json#domain-idna2008-urlencoded-utf8",
+]
+
+[[ability]]
+id = "domain.label_mutation"
+upstream = "DomainName::prepend(), append(), withLabel(), withoutLabel(), slice(), clear()"
+status = "covered"
+tests = [
+  "conformance_test.go::TestConformanceDomain",
+  "testdata/conformance/domain.json#domain-prepend-basic",
+  "testdata/conformance/domain.json#domain-append-basic",
+  "testdata/conformance/domain.json#domain-with-label-positive",
+  "testdata/conformance/domain.json#domain-without-label-positive",
+  "testdata/conformance/domain.json#domain-slice-offset",
+  "testdata/conformance/domain.json#domain-clear",
+]
+
+[[ability]]
+id = "domain.root_label"
+upstream = "Host::isAbsolute(), withRootLabel(), withoutRootLabel()"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceDomain",
+  "testdata/conformance/domain.json#domain-idna2008-absolute",
+  "testdata/conformance/domain.json#domain-with-root-label",
+  "testdata/conformance/domain.json#domain-without-root-label",
+]
+
+[[ability]]
+id = "domain.when"
+upstream = "Domain::when(), RegisteredName::when(), Suffix::when(), ResolvedDomain::when()"
+status = "covered"
+tests = [
+  "conformance_test.go::TestConformanceDomain",
+  "testdata/conformance/domain.json#domain-when-true",
+  "testdata/conformance/domain.json#domain-when-false",
+]
+
+[[ability]]
+id = "domain.strict_validation"
+upstream = "Host length, STD3 ASCII rules, ACE validation, percent-encoding, and mixed-script checks"
+status = "diverged"
+reason = "This package enforces strict DNS wire bounds (253 ASCII bytes, 63 bytes per label, 127 labels), validates Punycode ACE labels on ASCII inputs, rejects percent-encoded ASCII bytes and non-STD3 punctuation, rejects bare absolute suffixes (such as com.), and rejects single-label cross-script homographs under the UTS #39 Highly Restrictive profile."
+tests = [
+  "security_test.go::TestSecurityHostBoundsAndIsolation",
+]
+
+# --- IDNA UTS #46 ---
+
+[[ability]]
+id = "idna.to_ascii"
+upstream = "Idna::toAscii($domain, $options)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceIDNA",
+  "testdata/conformance/idna.json#idna-to-ascii-unicode-idna2008",
+  "testdata/conformance/idna.json#idna-to-ascii-unicode-idna2003",
+  "testdata/conformance/idna.json#idna-to-ascii-cjk",
+]
+
+[[ability]]
+id = "idna.to_unicode"
+upstream = "Idna::toUnicode($domain, $options)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceIDNA",
+  "testdata/conformance/idna.json#idna-to-unicode-punycode-cjk",
+  "testdata/conformance/idna.json#idna-to-unicode-punycode-eszett",
+]
+
+[[ability]]
+id = "idna.info_and_errors"
+upstream = "IdnaInfo::result(), isTransitionalDifferent(), errors(), error(), errorList(), SyntaxError::idnaInfo()"
+status = "covered"
+tests = [
+  "conformance_test.go::TestConformanceIDNA",
+  "testdata/conformance/idna.json#idna-to-ascii-disallowed",
+  "testdata/conformance/idna.json#idna-to-ascii-leading-hyphen",
+  "testdata/conformance/idna.json#idna-to-ascii-bidi-violation",
+]
+
+# --- Suffix / EffectiveTopLevelDomain ---
+
+[[ability]]
+id = "suffix.constructors"
+upstream = "Suffix::fromICANN(), fromPrivate(), fromIANA(), fromUnknown()"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceSuffix",
+  "testdata/conformance/suffix.json#suffix-from-icann",
+  "testdata/conformance/suffix.json#suffix-from-private",
+  "testdata/conformance/suffix.json#suffix-from-iana",
+  "testdata/conformance/suffix.json#suffix-from-unknown",
+]
+
+[[ability]]
+id = "suffix.classification"
+upstream = "EffectiveTopLevelDomain::isKnown(), isPublicSuffix(), isICANN(), isPrivate(), isIANA()"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceSuffix",
+  "testdata/conformance/suffix.json#suffix-from-icann",
+  "testdata/conformance/suffix.json#suffix-from-private",
+  "testdata/conformance/suffix.json#suffix-from-iana",
+  "testdata/conformance/suffix.json#suffix-from-unknown",
+]
+
+[[ability]]
+id = "suffix.normalize_and_convert"
+upstream = "Suffix::normalize($domain), toAscii(), toUnicode(), withRootLabel(), withoutRootLabel()"
+status = "covered"
+tests = [
+  "conformance_test.go::TestConformanceSuffix",
+  "testdata/conformance/suffix.json#suffix-idn-conversions",
+  "testdata/conformance/suffix.json#suffix-normalize-to-ascii",
+  "testdata/conformance/suffix.json#suffix-normalize-to-unicode",
+]
+
+# --- ResolvedDomain ---
+
+[[ability]]
+id = "resolved.constructors"
+upstream = "ResolvedDomain::fromICANN(), fromPrivate(), fromIANA(), fromUnknown()"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceResolved",
+  "testdata/conformance/resolved.json#resolved-from-icann-basic",
+  "testdata/conformance/resolved.json#resolved-from-private-basic",
+  "testdata/conformance/resolved.json#resolved-from-iana-basic",
+  "testdata/conformance/resolved.json#resolved-from-unknown-with-suffix",
+]
+
+[[ability]]
+id = "resolved.components"
+upstream = "ResolvedDomainName::domain(), suffix(), registrableDomain(), secondLevelDomain(), subDomain()"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceResolved",
+  "testdata/conformance/resolved.json#resolved-from-icann-basic",
+  "testdata/conformance/resolved.json#resolved-from-icann-absolute",
+]
+
+[[ability]]
+id = "resolved.conversions"
+upstream = "ResolvedDomain::toAscii(), toUnicode(), isAbsolute(), withRootLabel(), withoutRootLabel()"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceResolved",
+  "testdata/conformance/resolved.json#resolved-to-ascii-and-unicode",
+  "testdata/conformance/resolved.json#resolved-with-root-label",
+  "testdata/conformance/resolved.json#resolved-without-root-label",
+]
+
+[[ability]]
+id = "resolved.mutations"
+upstream = "ResolvedDomain::withSuffix(), withSubDomain(), withSecondLevelDomain()"
+status = "covered"
+tests = [
+  "conformance_test.go::TestConformanceResolved",
+  "testdata/conformance/resolved.json#resolved-with-suffix-private",
+  "testdata/conformance/resolved.json#resolved-with-subdomain-add",
+  "testdata/conformance/resolved.json#resolved-with-sld-basic",
+]
+
+# --- Public Suffix List Rules ---
+
+[[ability]]
+id = "rules.from_string_and_path"
+upstream = "Rules::fromString($content), Rules::fromPath($path)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceRules",
+  "testdata/conformance/rules.json#rules-from-string-custom",
+  "testdata/conformance/rules.json#rules-from-string-invalid-rule",
+  "testdata/conformance/rules.json#rules-from-path-missing",
+]
+
+[[ability]]
+id = "rules.resolve"
+upstream = "Rules::resolve($host)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceRules",
+  "psl_vectors_test.go::TestOfficialPSLVectors",
+  "testdata/conformance/rules.json#rules-resolve-icann-com",
+  "testdata/conformance/rules.json#rules-resolve-private-github-io",
+  "testdata/conformance/rules.json#rules-resolve-exception-kobe",
+  "testdata/conformance/rules.json#rules-resolve-exception-ck",
+]
+
+[[ability]]
+id = "rules.get_cookie_domain"
+upstream = "Rules::getCookieDomain($host)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceRules",
+  "testdata/conformance/rules.json#rules-cookie-icann",
+  "testdata/conformance/rules.json#rules-cookie-unknown-tld",
+  "testdata/conformance/rules.json#rules-cookie-bare-suffix-fails",
+]
+
+[[ability]]
+id = "rules.get_icann_domain"
+upstream = "Rules::getICANNDomain($host)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceRules",
+  "testdata/conformance/rules.json#rules-icann-valid",
+  "testdata/conformance/rules.json#rules-icann-absolute",
+  "testdata/conformance/rules.json#rules-icann-unknown-fails",
+]
+
+[[ability]]
+id = "rules.get_private_domain"
+upstream = "Rules::getPrivateDomain($host)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceRules",
+  "testdata/conformance/rules.json#rules-private-valid",
+  "testdata/conformance/rules.json#rules-private-absolute",
+  "testdata/conformance/rules.json#rules-private-icann-only-fails",
+]
+
+[[ability]]
+id = "rules.icann_formal_algorithm"
+upstream = "Rules ICANN section matching for unlisted intermediate labels"
+status = "diverged"
+reason = "This package applies the Mozilla Public Suffix List Formal Algorithm uniformly to both ICANN and private sections: only explicit rules, wildcards, and exceptions match, and unlisted intermediate labels are not treated as ICANN suffixes."
+tests = [
+  "security_test.go::TestSecurityPSLFormalAlgorithmUnlistedIntermediateICANN",
+]
+
+[[ability]]
+id = "rules.bounded_loading"
+upstream = "Size, rule-count, and transport bounds when loading PSL and IANA lists"
+status = "diverged"
+reason = "This package enforces default byte and entry caps when reading lists from strings, files, or HTTP responses, requires HTTPS by default, disables HTTP redirects, hashes cache keys with SHA-256, and redacts URI credentials and query strings in errors."
+tests = [
+  "rules_test.go::TestRulesParseErrorsAndBounds",
+  "tlds_test.go::TestTopLevelDomainsParsing",
+  "storage_test.go::TestTopLevelDomainsStorageAndSecurityChecks",
+  "security_test.go::TestSecurityURIRedactionAndRedirectRefusal",
+]
+
+# --- IANA Root Zone Top-Level Domains ---
+
+[[ability]]
+id = "tlds.from_string_and_path"
+upstream = "TopLevelDomains::fromString($content), TopLevelDomains::fromPath($path)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceTopLevelDomains",
+  "testdata/conformance/tlds.json#tlds-metadata-custom",
+  "testdata/conformance/tlds.json#tlds-from-string-invalid-header-fails",
+  "testdata/conformance/tlds.json#tlds-from-path-missing",
+]
+
+[[ability]]
+id = "tlds.metadata_and_iteration"
+upstream = "TopLevelDomains::version(), lastUpdated(), count(), isEmpty(), getIterator()"
+status = "covered"
+tests = [
+  "conformance_test.go::TestConformanceTopLevelDomains",
+  "testdata/conformance/tlds.json#tlds-metadata-custom",
+]
+
+[[ability]]
+id = "tlds.resolve_and_get_iana"
+upstream = "TopLevelDomains::resolve($host), TopLevelDomains::getIANADomain($host)"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceTopLevelDomains",
+  "testdata/conformance/tlds.json#tlds-resolve-com",
+  "testdata/conformance/tlds.json#tlds-resolve-idn-unicode",
+  "testdata/conformance/tlds.json#tlds-get-iana-com",
+  "testdata/conformance/tlds.json#tlds-get-iana-unknown-fails",
+]
+
+# --- Storage, Caching & HTTP Fetching ---
+
+[[ability]]
+id = "storage.resource_uris"
+upstream = "ResourceUri::PUBLIC_SUFFIX_LIST_URI, ResourceUri::TOP_LEVEL_DOMAIN_LIST_URI"
+status = "covered"
+tests = [
+  "conformance_test.go::TestConformanceStorage",
+  "testdata/conformance/storage.json#storage-resource-uris",
+]
+
+[[ability]]
+id = "storage.rules_and_tlds"
+upstream = "RulesStorage, TopLevelDomainsStorage, cache hit/miss/evict, HTTP error mapping"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceStorage",
+  "testdata/conformance/storage.json#storage-rules-cache-miss-then-hit",
+  "testdata/conformance/storage.json#storage-rules-http-404-fails",
+  "testdata/conformance/storage.json#storage-tlds-cache-miss-then-hit",
+  "testdata/conformance/storage.json#storage-tlds-http-503-fails",
+]
+
+# --- Error hierarchy and PHP-only hooks ---
+
+[[ability]]
+id = "errors.hierarchy"
+upstream = "CannotProcessHost, SyntaxError, UnableToResolveDomain, UnableToLoadResource, UnableToLoadPublicSuffixList, UnableToLoadTopLevelDomainList"
+status = "covered"
+core = true
+tests = [
+  "conformance_test.go::TestConformanceDomain",
+  "conformance_test.go::TestConformanceResolved",
+  "conformance_test.go::TestConformanceRules",
+  "conformance_test.go::TestConformanceTopLevelDomains",
+  "conformance_test.go::TestConformanceStorage",
+]
+
+[[ability]]
+id = "php.set_state"
+upstream = "__set_state() / var_export() hydration on value objects and rule collections"
+status = "diverged"
+reason = "PHP's __set_state() is a var_export() language hook; Go uses comparable value types, encoding/json marshaling, and RulesFromString/TopLevelDomainsFromString instead."
