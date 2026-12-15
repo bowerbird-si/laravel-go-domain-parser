@@ -221,8 +221,12 @@ func assertErrorMatches(t *testing.T, id string, err error, out fixtureOut) {
 		if len(se.IDNAInfo.ErrorList()) == 0 {
 			t.Errorf("case %s: expected non-empty IDNAInfo.ErrorList()", id)
 		}
-		if desc, ok := se.IDNAInfo.Error(*out.IDNAErrors); !ok || desc == "" {
-			t.Errorf("case %s: IDNAInfo.Error(%d) = (%q, %v), want non-empty description", id, *out.IDNAErrors, desc, ok)
+		for bit := uint32(1); bit != 0; bit <<= 1 {
+			if *out.IDNAErrors&bit != 0 {
+				if desc, ok := se.IDNAInfo.Error(bit); !ok || desc == "" {
+					t.Errorf("case %s: IDNAInfo.Error(%d) = (%q, %v), want non-empty description", id, bit, desc, ok)
+				}
+			}
 		}
 	}
 }
@@ -979,7 +983,11 @@ func TestConformanceStorage(t *testing.T) {
 				}
 				stub := &stubHTTPDoer{status: in.Status, body: in.Body}
 				cache := newMemoryCache()
-				factory := domainparser.NewStorageFactory(cache, domainparser.WithHTTPClient(stub))
+				factory := domainparser.NewStorageFactory(
+					cache,
+					domainparser.WithHTTPClient(stub),
+					domainparser.WithClientRequirePrivateSection(false),
+				)
 				storage := factory.CreatePublicSuffixListStorage("pdp_", time.Hour)
 
 				ctx := context.Background()
@@ -1033,7 +1041,11 @@ func TestConformanceStorage(t *testing.T) {
 				}
 				stub := &stubHTTPDoer{status: in.Status, body: in.Body}
 				cache := newMemoryCache()
-				factory := domainparser.NewStorageFactory(cache, domainparser.WithHTTPClient(stub))
+				factory := domainparser.NewStorageFactory(
+					cache,
+					domainparser.WithHTTPClient(stub),
+					domainparser.WithClientRequirePrivateSection(false),
+				)
 				storage := factory.CreateTopLevelDomainListStorage("pdp_", time.Hour)
 
 				ctx := context.Background()

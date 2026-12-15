@@ -76,6 +76,7 @@ func TestSecurityHostBoundsAndIsolation(t *testing.T) {
 		"0177.0.0.1",               // WHATWG octal IPv4
 		"0x7f.0.0.1",               // WHATWG hex IPv4
 		"0x7f.0x",                  // WHATWG bare 0x IPv4
+		"foo.0x100000000",          // WHATWG >32-bit hex final label
 		"2130706433",               // WHATWG 32-bit decimal IPv4
 		"foo.123",                  // WHATWG numeric final label
 		"192.168.0.1",              // IPv4
@@ -203,6 +204,20 @@ func TestSecurityResolvedMutationsReResolve(t *testing.T) {
 			mutatedSuffix.Suffix().String(), mutatedSuffix.Suffix().IsPrivate(), mutatedSuffix.RegistrableDomain().String())
 	}
 
+	// Unresolved fallback from Resolve("github") retains its *Rules origin so a
+	// subsequent WithSuffix(io) produces "github.io", re-resolves it, and fails as a bare private suffix.
+	unresolved := rules.Resolve("github")
+	ioSuffix, err := domainparser.SuffixFromICANN("io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forged, err := unresolved.WithSuffix(ioSuffix); err == nil {
+		t.Fatalf("expected Resolve(github).WithSuffix(io) to re-resolve and fail, got reg=%q suffix=%q",
+			forged.RegistrableDomain().String(), forged.Suffix().String())
+	} else if !errors.Is(err, domainparser.ErrUnableToResolve) {
+		t.Fatalf("expected ErrUnableToResolve on unresolved WithSuffix, got %v", err)
+	}
+
 	// Numeric SLD mutation (12345.com) and IPv4-shaped subdomain (192.0.2.1.example.com) succeed.
 	numMut, err := comBase.WithSecondLevelDomain("12345")
 	if err != nil || numMut.RegistrableDomain().String() != "12345.com" {
@@ -215,10 +230,18 @@ func TestSecurityResolvedMutationsReResolve(t *testing.T) {
 }
 
 func TestSecurityIDNAHelpersAndErrorBounds(t *testing.T) {
-	// IDNAToASCII enforces STD3 LDH and DNS label bounds on ASCII inputs.
+	// IDNAToASCII enforces STD3 LDH and DNS label bounds on ASCII inputs, and classifies empty "xn--" as InvalidACELabel.
 	for _, bad := range []string{"foo_bar.com", "ab--cd.com", strings.Repeat("a", 64) + ".com", "-bad.com", "bad-.com"} {
 		if _, err := domainparser.IDNAToASCII(bad, domainparser.IDNA2008); !errors.Is(err, domainparser.ErrSyntax) {
 			t.Errorf("IDNAToASCII(%q) expected ErrSyntax, got %v", bad, err)
+		}
+	}
+	if _, err := domainparser.IDNAToASCII("xn--.com", domainparser.IDNA2008); !errors.Is(err, domainparser.ErrSyntax) {
+		t.Fatalf("IDNAToASCII(xn--.com) expected ErrSyntax, got %v", err)
+	} else {
+		var se *domainparser.SyntaxError
+		if !errors.As(err, &se) || se.IDNAInfo == nil || se.IDNAInfo.Errors() != domainparser.IDNAErrorInvalidACELabel {
+			t.Fatalf("IDNAToASCII(xn--.com) IDNAInfo = %+v, want IDNAErrorInvalidACELabel (%d)", se.IDNAInfo, domainparser.IDNAErrorInvalidACELabel)
 		}
 	}
 
@@ -279,6 +302,9 @@ func TestSecurityURIRedactionAndRedirectRefusal(t *testing.T) {
 		switch r.URL.Path {
 		case "/redirect":
 			http.Redirect(w, r, "/target", http.StatusFound)
+		case "/bad-redirect":
+			w.Header().Set("Location", "http://user:locsecret@evil.example.com:badport/path?tok=locquery")
+			w.WriteHeader(http.StatusFound)
 		case "/fail":
 			w.WriteHeader(http.StatusInternalServerError)
 		}
@@ -308,22 +334,48 @@ func TestSecurityURIRedactionAndRedirectRefusal(t *testing.T) {
 		t.Fatalf("expected WithHTTPTransport client to refuse redirects, got %v", err)
 	}
 
-	// Credentials and query tokens are redacted from returned error text, LoadError.Source,
-	// AND nested wrapped transport errors (LoadError.Unwrap).
+	// Credentials and query tokens are redacted across the ENTIRE error tree
+	// (including multi-unwrap LoadError.Unwrap() []error and malformed redirect Location headers).
+	checkErrorTree := func(t *testing.T, err error, secrets ...string) {
+		t.Helper()
+		var walk func(e error)
+		walk = func(e error) {
+			if e == nil {
+				return
+			}
+			for _, sec := range secrets {
+				if strings.Contains(e.Error(), sec) {
+					t.Fatalf("error tree node %T leaked secret %q: %v", e, sec, e)
+				}
+			}
+			if multi, ok := e.(interface{ Unwrap() []error }); ok {
+				for _, child := range multi.Unwrap() {
+					walk(child)
+				}
+				return
+			}
+			walk(errors.Unwrap(e))
+		}
+		walk(err)
+	}
+
 	secretURL := strings.Replace(srv.URL, "http://", "http://user:supersecret@", 1) + "/redirect?token=topsecret#frag"
 	_, err := client.Get(ctx, secretURL)
 	if err == nil {
 		t.Fatal("expected error on redirect response")
 	}
-	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
-		if strings.Contains(cur.Error(), "supersecret") || strings.Contains(cur.Error(), "topsecret") || strings.Contains(cur.Error(), "frag") {
-			t.Fatalf("error chain leaked secret URI components: %v", cur)
-		}
-	}
+	checkErrorTree(t, err, "supersecret", "topsecret", "frag")
 	var le *domainparser.LoadError
 	if errors.As(err, &le) {
 		if strings.Contains(le.Source, "supersecret") || strings.Contains(le.Source, "topsecret") {
 			t.Fatalf("LoadError.Source leaked secret URI components: %q", le.Source)
 		}
 	}
+
+	badLocURL := strings.Replace(srv.URL, "http://", "http://user:supersecret@", 1) + "/bad-redirect?token=topsecret"
+	_, badLocErr := client.Get(ctx, badLocURL)
+	if badLocErr == nil {
+		t.Fatal("expected error on malformed redirect Location")
+	}
+	checkErrorTree(t, badLocErr, "supersecret", "topsecret", "locsecret", "locquery")
 }

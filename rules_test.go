@@ -186,4 +186,21 @@ func TestRulesCrossSectionFormalAlgorithm(t *testing.T) {
 		t.Fatalf("expected ICANN exception !x.test to prevail (suffix=test reg=x.test), got suffix=%q icann=%v reg=%q",
 			got.Suffix().String(), got.Suffix().IsICANN(), got.RegistrableDomain().String())
 	}
+
+	// 3. Inline-annotated PSL rules (rule token followed by whitespace and "// comment")
+	//    must be loaded per PSL Format Entry Specification, never silently skipped.
+	annotated, err := domainparser.RulesFromString(
+		"// ===BEGIN ICANN DOMAINS===\nio // British Indian Ocean Territory\n// ===END ICANN DOMAINS===\n" +
+			"// ===BEGIN PRIVATE DOMAINS===\ngithub.io // GitHub Pages\n// ===END PRIVATE DOMAINS===\n",
+	)
+	if err != nil {
+		t.Fatalf("RulesFromString(annotated) failed: %v", err)
+	}
+	if _, err := annotated.GetCookieDomain("github.io"); !errors.Is(err, domainparser.ErrUnableToResolve) {
+		t.Fatalf("annotated PRIVATE rule github.io was skipped; expected ErrUnableToResolve, got %v", err)
+	}
+	annSub, err := annotated.GetCookieDomain("tenant.github.io")
+	if err != nil || !annSub.Suffix().IsPrivate() || annSub.Suffix().String() != "github.io" {
+		t.Fatalf("annotated PRIVATE resolution = (%+v, %v)", annSub, err)
+	}
 }

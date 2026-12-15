@@ -224,14 +224,14 @@ func parseRulesBytesWithConfig(content []byte, cfg loadConfig) (*Rules, error) {
 		if section != SuffixICANN && section != SuffixPrivate {
 			continue
 		}
-		if strings.Contains(line, "//") {
+		if strings.HasPrefix(line, "//") {
 			continue
 		}
 		// Per PSL formal specification, each rule line is read up to the first whitespace.
 		if idx := strings.IndexAny(line, " \t"); idx >= 0 {
 			line = line[:idx]
 		}
-		if line == "" {
+		if line == "" || strings.HasPrefix(line, "//") {
 			continue
 		}
 
@@ -399,10 +399,10 @@ func (r *Rules) Resolve(host string) ResolvedDomain {
 	var resolveErr *ResolveError
 	if errors.As(err, &resolveErr) {
 		out, _ := ResolvedDomainFromUnknown(resolveErr.Domain, 0)
-		return out
+		return out.withOrigin(r, SuffixUnknown)
 	}
 	out, _ := ResolvedDomainFromUnknown(NullDomain(), 0)
-	return out
+	return out.withOrigin(r, SuffixUnknown)
 }
 
 // ResolveDomain resolves a pre-parsed Domain against both ICANN and PRIVATE sections
@@ -415,10 +415,10 @@ func (r *Rules) ResolveDomain(d Domain) ResolvedDomain {
 	var resolveErr *ResolveError
 	if errors.As(err, &resolveErr) {
 		out, _ := ResolvedDomainFromUnknown(resolveErr.Domain, 0)
-		return out
+		return out.withOrigin(r, SuffixUnknown)
 	}
 	out, _ := ResolvedDomainFromUnknown(NullDomain(), 0)
-	return out
+	return out.withOrigin(r, SuffixUnknown)
 }
 
 // GetCookieDomain resolves host against ICANN, PRIVATE, and fallback unknown rules

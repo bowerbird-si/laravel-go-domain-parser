@@ -244,11 +244,10 @@ func isWHATWGIPv4(s string) bool {
 	if last == "" {
 		return false
 	}
-	if isAllASCIIDigits(last) {
+	if isAllASCIIDigits(last) || isWHATWGHexNumber(last) {
 		return true
 	}
-	_, ok := parseWHATWGIPv4Number(last)
-	return ok
+	return false
 }
 
 func isAllASCIIDigits(s string) bool {
@@ -263,45 +262,18 @@ func isAllASCIIDigits(s string) bool {
 	return true
 }
 
-func parseWHATWGIPv4Number(s string) (uint64, bool) {
-	if s == "" {
-		return 0, false
+// isWHATWGHexNumber matches step 4 of WHATWG URL Standard "ends in a number":
+// "0x" / "0X" followed by zero or more ASCII hex digits, regardless of 32-bit overflow.
+func isWHATWGHexNumber(s string) bool {
+	if len(s) < 2 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X') {
+		return false
 	}
-	radix := uint64(10)
-	digits := s
-	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
-		radix = 16
-		digits = s[2:]
-		if digits == "" {
-			return 0, true // WHATWG treats bare "0x" as 0
+	for i := 2; i < len(s); i++ {
+		if _, ok := fromHex(s[i]); !ok {
+			return false
 		}
-	} else if len(s) >= 2 && s[0] == '0' {
-		radix = 8
-		digits = s[1:]
 	}
-	var val uint64
-	for i := 0; i < len(digits); i++ {
-		c := digits[i]
-		var d uint64
-		switch {
-		case c >= '0' && c <= '9':
-			d = uint64(c - '0')
-		case radix == 16 && c >= 'a' && c <= 'f':
-			d = uint64(c-'a') + 10
-		case radix == 16 && c >= 'A' && c <= 'F':
-			d = uint64(c-'A') + 10
-		default:
-			return 0, false
-		}
-		if d >= radix {
-			return 0, false
-		}
-		if val > (1<<32-1-d)/radix {
-			return 0, false
-		}
-		val = val*radix + d
-	}
-	return val, true
+	return true
 }
 
 // isValidASCIIHost validates pure ASCII hostnames against RFC 1035/3986 bounds.
@@ -636,6 +608,10 @@ func classifyIDNAError(input string, err error) uint32 {
 		}
 		if len(lbl) > MaxLabelBytes {
 			flags |= IDNAErrorLabelTooLong
+		}
+		if strings.EqualFold(lbl, "xn--") {
+			flags |= IDNAErrorInvalidACELabel
+			continue
 		}
 		if strings.HasPrefix(lbl, "-") {
 			flags |= IDNAErrorLeadingHyphen

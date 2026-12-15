@@ -215,16 +215,16 @@ func TestStorageSecurityHardening(t *testing.T) {
 	cache := &failingSetCache{memoryCache: newMemoryCache()}
 	hmacKey := []byte("super-secret-cache-auth-key-32b!")
 
-	factory := domainparser.NewStorageFactory(
+	// 1. Default StorageFactory (without WithClientRequirePrivateSection) enforces complete PSL snapshots.
+	defaultFactory := domainparser.NewStorageFactory(
 		cache,
 		domainparser.WithAllowHTTP(true),
 		domainparser.WithCacheHMACKey(hmacKey),
-		domainparser.WithClientRequirePrivateSection(true),
 	)
-	pslStore := factory.CreatePublicSuffixListStorage("pdp:", time.Hour)
-	tldStore := factory.CreateTopLevelDomainListStorage("iana:", time.Hour)
+	pslStore := defaultFactory.CreatePublicSuffixListStorage("pdp:", time.Hour)
+	tldStore := defaultFactory.CreateTopLevelDomainListStorage("iana:", time.Hour)
 
-	// 1. Seed valid PSL and IANA snapshots into authenticated cache.
+	// Seed valid PSL and IANA snapshots into authenticated cache.
 	r1, err := pslStore.Get(ctx, srv.URL+"/Policy/A?v=1")
 	if err != nil || !r1.Resolve("tenant.github.io").Suffix().IsPrivate() {
 		t.Fatalf("initial PSL load failed: (%+v, %v)", r1, err)
@@ -232,6 +232,20 @@ func TestStorageSecurityHardening(t *testing.T) {
 	t1, err := tldStore.Get(ctx, srv.URL+"/tlds.txt")
 	if err != nil || t1.Count() != 2 {
 		t.Fatalf("initial IANA load failed: (%+v, %v)", t1, err)
+	}
+
+	// Verify expired HMAC-sealed cache entries are rejected after TTL even if backend still serves them.
+	shortTTLStore := defaultFactory.CreatePublicSuffixListStorage("short:", 20*time.Millisecond)
+	if _, err := shortTTLStore.Get(ctx, srv.URL+"/Policy/A?v=1"); err != nil {
+		t.Fatalf("shortTTLStore.Get failed: %v", err)
+	}
+	beforeExpiry := hits.Load()
+	time.Sleep(35 * time.Millisecond)
+	if _, err := shortTTLStore.Get(ctx, srv.URL+"/Policy/A?v=1"); err != nil {
+		t.Fatalf("shortTTLStore.Get after TTL expiry failed: %v", err)
+	}
+	if hits.Load() <= beforeExpiry {
+		t.Fatalf("expected stale HMAC cache entry past TTL to be rejected and refetched")
 	}
 
 	// 2. Case-sensitive URI paths do not collide in cache.

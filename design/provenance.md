@@ -49,7 +49,7 @@ To avoid any Apache-2.0 code derivation in `laravel-go-domain-parser`:
    (`https://github.com/publicsuffix/list/wiki/Format`):
    - Explicit finite-state section scanning (`// ===BEGIN ICANN DOMAINS===` / `// ===END ICANN DOMAINS===`,
      `// ===BEGIN PRIVATE DOMAINS===` / `// ===END PRIVATE DOMAINS===`) rejecting unclosed or empty sections.
-   - Iterative right-to-left typed trie (`pslNode` with `children`, `wildcard`, `exceptions`, and `isRule`).
+   - Iterative right-to-left typed trie (`trieNode` with `children`, `wildcard`, `exceptions`, and `isRule`).
    - Exact Formal Algorithm evaluation across ICANN and PRIVATE sections: unlisted intermediate nodes
      never match; exception rules (`!`) take precedence over wildcard/exact rules; among remaining
      matches, the rule with the highest label count prevails; implicit `*` fallback applies when no rule

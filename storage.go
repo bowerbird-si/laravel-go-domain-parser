@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,9 +68,10 @@ func refuseRedirect(_ *http.Request, _ []*http.Request) error {
 
 func resolveClientConfig(opts []ClientOption) clientConfig {
 	cfg := clientConfig{
-		timeout:   DefaultHTTPTimeout,
-		maxBytes:  DefaultMaxListBytes,
-		userAgent: "laravel-go-domain-parser/" + Version,
+		timeout:               DefaultHTTPTimeout,
+		maxBytes:              DefaultMaxListBytes,
+		requirePrivateSection: true,
+		userAgent:             "laravel-go-domain-parser/" + Version,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -186,9 +189,14 @@ func RedactURI(rawURI string) string {
 	return u.String()
 }
 
+var embeddedURIRegexp = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>]+`)
+
 func sanitizeTransportError(err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return err
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
@@ -197,6 +205,14 @@ func sanitizeTransportError(err error) error {
 			URL: RedactURI(urlErr.URL),
 			Err: sanitizeTransportError(urlErr.Err),
 		}
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "Location header") {
+		return errors.New("HTTP redirect Location header could not be parsed")
+	}
+	if strings.Contains(msg, "://") {
+		redacted := embeddedURIRegexp.ReplaceAllStringFunc(msg, RedactURI)
+		return errors.New(redacted)
 	}
 	return err
 }
@@ -334,41 +350,67 @@ func storageCacheKey(prefix, rawURI string) string {
 	return prefix + hex.EncodeToString(sum[:])
 }
 
-const cacheEnvelopePrefix = "pdp-hmac-v1:"
+const cacheEnvelopePrefix = "pdp-hmac-v2:"
 
-func sealCachePayload(key, cacheKey, payload []byte) []byte {
+func sealCachePayload(key, cacheKey, payload []byte, now time.Time) []byte {
 	if len(key) == 0 {
 		return payload
 	}
-	mac := computeCacheMAC(key, cacheKey, payload)
-	out := make([]byte, 0, len(cacheEnvelopePrefix)+64+1+len(payload))
+	ts := strconv.FormatInt(now.UTC().UnixNano(), 10)
+	mac := computeCacheMAC(key, cacheKey, ts, payload)
+	out := make([]byte, 0, len(cacheEnvelopePrefix)+len(ts)+1+64+1+len(payload))
 	out = append(out, cacheEnvelopePrefix...)
+	out = append(out, ts...)
+	out = append(out, ':')
 	out = append(out, mac...)
 	out = append(out, '\n')
 	out = append(out, payload...)
 	return out
 }
 
-func openCachePayload(key, cacheKey, stored []byte) ([]byte, bool) {
+func openCachePayload(key, cacheKey, stored []byte, ttl time.Duration, now time.Time) ([]byte, bool) {
 	if len(key) == 0 {
 		return stored, true
 	}
-	headerLen := len(cacheEnvelopePrefix) + 64 + 1
-	if len(stored) < headerLen || !bytes.HasPrefix(stored, []byte(cacheEnvelopePrefix)) || stored[headerLen-1] != '\n' {
+	if !bytes.HasPrefix(stored, []byte(cacheEnvelopePrefix)) {
 		return nil, false
 	}
-	gotMAC := stored[len(cacheEnvelopePrefix) : headerLen-1]
-	payload := stored[headerLen:]
-	wantMAC := computeCacheMAC(key, cacheKey, payload)
+	nl := bytes.IndexByte(stored, '\n')
+	if nl <= len(cacheEnvelopePrefix) {
+		return nil, false
+	}
+	header := string(stored[len(cacheEnvelopePrefix):nl])
+	sep := strings.IndexByte(header, ':')
+	if sep <= 0 || len(header)-sep-1 != 64 {
+		return nil, false
+	}
+	tsStr := header[:sep]
+	gotMAC := []byte(header[sep+1:])
+	tsNano, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return nil, false
+	}
+	sealedAt := time.Unix(0, tsNano)
+	// Enforce cache TTL freshness and reject implausibly future-dated envelopes (> 5m skew).
+	if sealedAt.Sub(now) > 5*time.Minute {
+		return nil, false
+	}
+	if ttl > 0 && now.Sub(sealedAt) > ttl {
+		return nil, false
+	}
+	payload := stored[nl+1:]
+	wantMAC := computeCacheMAC(key, cacheKey, tsStr, payload)
 	if !hmac.Equal(gotMAC, wantMAC) {
 		return nil, false
 	}
 	return payload, true
 }
 
-func computeCacheMAC(key, cacheKey, payload []byte) []byte {
+func computeCacheMAC(key, cacheKey []byte, ts string, payload []byte) []byte {
 	h := hmac.New(sha256.New, key)
 	h.Write(cacheKey)
+	h.Write([]byte{0})
+	h.Write([]byte(ts))
 	h.Write([]byte{0})
 	h.Write(payload)
 	sum := h.Sum(nil)
@@ -377,24 +419,39 @@ func computeCacheMAC(key, cacheKey, payload []byte) []byte {
 	return dst
 }
 
+type keyLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type keyLocks struct {
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]*keyLockEntry
 }
 
 func (k *keyLocks) lock(key string) func() {
 	k.mu.Lock()
 	if k.locks == nil {
-		k.locks = make(map[string]*sync.Mutex)
+		k.locks = make(map[string]*keyLockEntry)
 	}
-	m, ok := k.locks[key]
+	entry, ok := k.locks[key]
 	if !ok {
-		m = &sync.Mutex{}
-		k.locks[key] = m
+		entry = &keyLockEntry{}
+		k.locks[key] = entry
 	}
+	entry.refs++
 	k.mu.Unlock()
-	m.Lock()
-	return m.Unlock
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		k.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(k.locks, key)
+		}
+		k.mu.Unlock()
+	}
 }
 
 // RulesStorage retrieves, validates, and caches Public Suffix Lists
@@ -446,7 +503,7 @@ func (s *RulesStorage) Get(ctx context.Context, uri string) (*Rules, error) {
 		return nil, err
 	}
 	if s.cache != nil {
-		sealed := sealCachePayload(s.client.cfg.cacheHMACKey, []byte(key), raw)
+		sealed := sealCachePayload(s.client.cfg.cacheHMACKey, []byte(key), raw, time.Now())
 		_ = s.cache.Set(ctx, key, sealed, s.ttl)
 	}
 	return parsed, nil
@@ -460,7 +517,7 @@ func (s *RulesStorage) tryCache(ctx context.Context, key string) (*Rules, bool) 
 	if err != nil || !ok {
 		return nil, false
 	}
-	raw, authentic := openCachePayload(s.client.cfg.cacheHMACKey, []byte(key), stored)
+	raw, authentic := openCachePayload(s.client.cfg.cacheHMACKey, []byte(key), stored, s.ttl, time.Now())
 	if !authentic || int64(len(raw)) > s.client.cfg.maxBytes {
 		return nil, false
 	}
@@ -488,7 +545,7 @@ func (s *RulesStorage) Refresh(ctx context.Context, uri string) (*Rules, error) 
 		return nil, err
 	}
 	if s.cache != nil {
-		sealed := sealCachePayload(s.client.cfg.cacheHMACKey, []byte(key), raw)
+		sealed := sealCachePayload(s.client.cfg.cacheHMACKey, []byte(key), raw, time.Now())
 		if setErr := s.cache.Set(ctx, key, sealed, s.ttl); setErr != nil {
 			return parsed, fmt.Errorf("domainparser: failed to store refreshed public suffix list in cache: %w", setErr)
 		}
@@ -555,7 +612,7 @@ func (s *TopLevelDomainsStorage) Get(ctx context.Context, uri string) (*TopLevel
 		return nil, err
 	}
 	if s.cache != nil {
-		sealed := sealCachePayload(s.client.cfg.cacheHMACKey, []byte(key), raw)
+		sealed := sealCachePayload(s.client.cfg.cacheHMACKey, []byte(key), raw, time.Now())
 		_ = s.cache.Set(ctx, key, sealed, s.ttl)
 	}
 	return parsed, nil
@@ -569,7 +626,7 @@ func (s *TopLevelDomainsStorage) tryCache(ctx context.Context, key string) (*Top
 	if err != nil || !ok {
 		return nil, false
 	}
-	raw, authentic := openCachePayload(s.client.cfg.cacheHMACKey, []byte(key), stored)
+	raw, authentic := openCachePayload(s.client.cfg.cacheHMACKey, []byte(key), stored, s.ttl, time.Now())
 	if !authentic || int64(len(raw)) > s.client.cfg.maxBytes {
 		return nil, false
 	}
@@ -596,7 +653,7 @@ func (s *TopLevelDomainsStorage) Refresh(ctx context.Context, uri string) (*TopL
 		return nil, err
 	}
 	if s.cache != nil {
-		sealed := sealCachePayload(s.client.cfg.cacheHMACKey, []byte(key), raw)
+		sealed := sealCachePayload(s.client.cfg.cacheHMACKey, []byte(key), raw, time.Now())
 		if setErr := s.cache.Set(ctx, key, sealed, s.ttl); setErr != nil {
 			return parsed, fmt.Errorf("domainparser: failed to store refreshed TLD list in cache: %w", setErr)
 		}
