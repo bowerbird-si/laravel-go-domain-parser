@@ -1,0 +1,77 @@
+tagline = "Go port of jeremykendall/php-domain-parser: Mozilla Public Suffix List and IANA TLD domain parser."
+
+lead = """
+Parse untrusted hostnames into registrable domains, subdomains, second-level domains, and ICANN, private, or IANA suffixes with strict UTS #46 IDNA2008 normalization. Includes a framework-free core package, bundled PSL and IANA snapshots, bounded cache-backed HTTP refreshers, and a Laravel for Go validation rule.
+"""
+
+install = "go get github.com/bowerbird-si/laravel-go-domain-parser"
+
+[[feature]]
+title = "ICANN and private PSL sections"
+text = "Distinguish ICANN, private hosting, and unknown suffixes with Mozilla PSL Formal Algorithm wildcard and exception precedence."
+
+[[feature]]
+title = "IANA root-zone TLD list"
+text = "Validate and resolve top-level domains directly against the IANA root-zone TLD list with version and timestamp metadata."
+
+[[feature]]
+title = "Strict UTS #46 IDNA2008 and IDNA2003"
+text = "Normalize internationalized hostnames with STD3 rules, BiDi validation, CONTEXTJ joiner checks, and RFC 1035 length bounds."
+
+[[feature]]
+title = "Framework-free core"
+text = "The root domainparser package depends only on the Go standard library and golang.org/x/net/idna with zero Laravel imports."
+
+[[feature]]
+title = "Laravel for Go adapter"
+text = "Install laraveldomainparser for environment config, cache-backed list refreshes, a domain-parser:refresh command, and ValidDomain validation."
+
+[[feature]]
+title = "Bundled and refreshable snapshots"
+text = "Start immediately with embedded PSL (MPL-2.0) and IANA snapshots or refresh from HTTPS sources with size and redirect bounds."
+
+[[example]]
+title = "Resolve a domain against the Public Suffix List"
+text = "Split a hostname into registrable domain, subdomain, and ICANN suffix."
+lang = "go"
+code = """
+rules, err := domainparser.BundledRules()
+if err != nil {
+	panic(err)
+}
+
+res := rules.Resolve("www.PreF.OkiNawA.jP")
+fmt.Println(res.RegistrableDomain()) // pref.okinawa.jp
+fmt.Println(res.Suffix())            // okinawa.jp
+fmt.Println(res.Suffix().IsICANN())  // true
+"""
+
+[[example]]
+title = "Distinguish private hosting suffixes"
+text = "Isolate tenants under private Public Suffix List entries such as github.io."
+lang = "go"
+code = """
+priv, err := rules.GetPrivateDomain("app.github.io")
+if err != nil {
+	panic(err)
+}
+fmt.Println(priv.RegistrableDomain()) // app.github.io
+fmt.Println(priv.Suffix())            // github.io
+fmt.Println(priv.Suffix().IsPrivate()) // true
+"""
+
+[[example]]
+title = "Validate hostnames in Laravel for Go"
+text = "Enforce a known public suffix and valid registrable domain on form input."
+lang = "go"
+code = """
+type TenantForm struct {
+	Host string `json:"host"`
+}
+
+func (f *TenantForm) Rules() validation.Rules {
+	return validation.For(f,
+		rule.Field(&f.Host, rule.Required, laraveldomainparser.ValidDomain{}.KnownSuffix()),
+	)
+}
+"""
