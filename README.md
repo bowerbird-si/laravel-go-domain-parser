@@ -1,7 +1,7 @@
 # laravel-go-domain-parser
 
 <!-- kit:badges -->
-[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-go-domain-parser/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-go-domain-parser/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://github.com/bowerbird-si/laravel-go-domain-parser/blob/main/docs/index.md) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%20166%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![Go 1.27](https://img.shields.io/badge/Go-1.27-blue?style=flat&logo=go)](#compatibility) [![Licence: MIT AND MPL-2.0](https://img.shields.io/badge/licence-MIT%20AND%20MPL--2.0-blue?style=flat)](#status-and-licence)
+[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-go-domain-parser/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-go-domain-parser/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://github.com/bowerbird-si/laravel-go-domain-parser/blob/main/docs/index.md) [![PHP parity: core](https://img.shields.io/badge/parity-core%20%C2%B7%20166%20fixtures-green?style=flat&logo=php)](#php-parity) [![Go 1.27](https://img.shields.io/badge/Go-1.27-blue?style=flat&logo=go)](#compatibility) [![Licence: MIT AND MPL-2.0](https://img.shields.io/badge/licence-MIT%20AND%20MPL--2.0-blue?style=flat)](#status-and-licence)
 <!-- /kit:badges -->
 
 Go port of [`jeremykendall/php-domain-parser`](https://github.com/jeremykendall/php-domain-parser): Public Suffix List and IANA root-zone domain parser with IDNA support and Laravel validation.
@@ -56,7 +56,7 @@ Follows [jeremykendall/php-domain-parser](https://github.com/jeremykendall/php-d
 
 | Parity level | Abilities | Covered | Diverged | Planned | PHP fixtures | Last verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| full | 34 | 30 | 4 | 0 | 166 | 2026-12-15 |
+| core | 34 | 30 | 4 | 0 | 166 | 2026-12-15 |
 
 Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/laravel-go-domain-parser/blob/main/parity.toml), with the tests that cover it or the reason it differs.
 <!-- /kit:parity -->
@@ -84,7 +84,7 @@ See the [guide](docs/index.md) for configuration, validation rules, cookbook rec
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-34 tests · 166 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
+41 tests · 166 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

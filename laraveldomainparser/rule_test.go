@@ -48,7 +48,17 @@ func TestValidDomainModes(t *testing.T) {
 
 	// Default KnownSuffix mode: accepts ICANN and private domains, rejects unknown TLDs, bare suffixes, IPs, trailing dots.
 	knownRule := laraveldomainparser.ValidDomain{}.WithRules(rules)
-	for _, okHost := range []string{"", "example.com", "www.pref.okinawa.jp", "app.github.io", "bébé.be"} {
+	for _, okHost := range []string{
+		"",
+		"example.com",
+		"12345.com",
+		"www.163.com",
+		"www.pref.okinawa.jp",
+		"app.github.io",
+		"bébé.be",
+		"www.faß.de",
+		"www.xn--fa-hia.de",
+	} {
 		if err := validateHost(t, ctx, okHost, knownRule); err != nil {
 			t.Errorf("KnownSuffix(%q) unexpected error: %v", okHost, err)
 		}
@@ -60,15 +70,33 @@ func TestValidDomainModes(t *testing.T) {
 		"co.uk",
 		"github.io",
 		"example.faketld",
+		"foo_bar.com",
+		"ab--cd.com",
 		"192.168.1.1",
+		"127.1",
+		"0177.0.0.1",
+		"0x7f.0.0.1",
+		"2130706433",
+		"foo.123",
 		"[::1]",
 		"evil/path.com",
 		"a⒈com",
+		"p\u0430ypal.com",
+		"xn--pypal-4ve.com",
 		strings.Repeat("a", domainparser.MaxRawInputBytes+10),
 	} {
 		if err := validateHost(t, ctx, badHost, knownRule); err == nil {
 			t.Errorf("KnownSuffix(%q) expected failure", badHost)
 		}
+	}
+
+	// IDNA2003 mode handles transitional Unicode and ACE domains.
+	idna2003Rule := laraveldomainparser.ValidDomain{}.WithIDNA2003().WithRules(rules)
+	if err := validateHost(t, ctx, "www.faß.de", idna2003Rule); err != nil {
+		t.Errorf("IDNA2003(www.faß.de) failed: %v", err)
+	}
+	if err := validateHost(t, ctx, "foo_bar.com", idna2003Rule); err == nil {
+		t.Error("IDNA2003(foo_bar.com) expected failure")
 	}
 
 	// ICANNOnly rejects private-only expectation? Note: app.github.io has ICANN suffix "io",

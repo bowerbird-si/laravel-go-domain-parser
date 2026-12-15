@@ -1,14 +1,18 @@
 package domainparser
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -46,11 +50,18 @@ type HTTPDoer interface {
 type ClientOption func(*clientConfig)
 
 type clientConfig struct {
-	httpClient HTTPDoer
-	timeout    time.Duration
-	maxBytes   int64
-	allowHTTP  bool
-	userAgent  string
+	httpClient            HTTPDoer
+	transport             http.RoundTripper
+	timeout               time.Duration
+	maxBytes              int64
+	allowHTTP             bool
+	requirePrivateSection bool
+	cacheHMACKey          []byte
+	userAgent             string
+}
+
+func refuseRedirect(_ *http.Request, _ []*http.Request) error {
+	return errors.New("HTTP redirects are disabled when fetching domain lists")
 }
 
 func resolveClientConfig(opts []ClientOption) clientConfig {
@@ -75,23 +86,41 @@ func resolveClientConfig(opts []ClientOption) clientConfig {
 	}
 	if cfg.httpClient == nil {
 		cfg.httpClient = &http.Client{
-			Timeout: cfg.timeout,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return errors.New("HTTP redirects are disabled when fetching domain lists")
-			},
+			Transport:     cfg.transport,
+			Timeout:       cfg.timeout,
+			CheckRedirect: refuseRedirect,
 		}
+	} else if hc, ok := cfg.httpClient.(*http.Client); ok {
+		// Clone *http.Client so redirect refusal and timeout are enforced even when a
+		// caller supplied a custom *http.Client.
+		cloned := *hc
+		cloned.CheckRedirect = refuseRedirect
+		if cloned.Timeout <= 0 || cloned.Timeout > cfg.timeout {
+			cloned.Timeout = cfg.timeout
+		}
+		cfg.httpClient = &cloned
 	}
 	return cfg
 }
 
-// WithHTTPClient supplies a custom HTTP client (such as an *http.Client with a custom transport).
+// WithHTTPClient supplies a custom HTTP client. When an *http.Client is passed, it is shallow-cloned
+// to preserve redirect refusal and timeout bounds. For custom TLS or proxy settings, prefer
+// WithHTTPTransport so this package owns the *http.Client directly.
 func WithHTTPClient(client HTTPDoer) ClientOption {
 	return func(cfg *clientConfig) {
 		cfg.httpClient = client
 	}
 }
 
-// WithHTTPTimeout sets the timeout on the default HTTP client.
+// WithHTTPTransport configures the http.RoundTripper used by the package-owned *http.Client,
+// retaining built-in timeout and redirect-refusal protections.
+func WithHTTPTransport(rt http.RoundTripper) ClientOption {
+	return func(cfg *clientConfig) {
+		cfg.transport = rt
+	}
+}
+
+// WithHTTPTimeout sets the per-request timeout for fetching remote lists.
 func WithHTTPTimeout(d time.Duration) ClientOption {
 	return func(cfg *clientConfig) {
 		if d > 0 {
@@ -116,6 +145,25 @@ func WithAllowHTTP(allow bool) ClientOption {
 	}
 }
 
+// WithClientRequirePrivateSection requires fetched and cached Public Suffix Lists to include
+// both closed ICANN and PRIVATE sections with at least one rule each.
+func WithClientRequirePrivateSection(require bool) ClientOption {
+	return func(cfg *clientConfig) {
+		cfg.requirePrivateSection = require
+	}
+}
+
+// WithCacheHMACKey enables HMAC-SHA256 authentication on cached list envelopes stored and
+// read by RulesStorage and TopLevelDomainsStorage. Entries without a valid MAC are treated
+// as corrupt and refetched.
+func WithCacheHMACKey(key []byte) ClientOption {
+	return func(cfg *clientConfig) {
+		if len(key) > 0 {
+			cfg.cacheHMACKey = slices.Clone(key)
+		}
+	}
+}
+
 // WithUserAgent sets the User-Agent header sent when fetching remote lists.
 func WithUserAgent(ua string) ClientOption {
 	return func(cfg *clientConfig) {
@@ -125,9 +173,11 @@ func WithUserAgent(ua string) ClientOption {
 	}
 }
 
-func redactURI(rawURI string) string {
+// RedactURI strips credentials (userinfo), query parameters, and fragments from a URI
+// so error messages and logs never expose secrets embedded in a list URL.
+func RedactURI(rawURI string) string {
 	u, err := url.Parse(rawURI)
-	if err != nil {
+	if err != nil || u.Opaque != "" {
 		return "<invalid-uri>"
 	}
 	u.User = nil
@@ -136,11 +186,26 @@ func redactURI(rawURI string) string {
 	return u.String()
 }
 
+func sanitizeTransportError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return &url.Error{
+			Op:  urlErr.Op,
+			URL: RedactURI(urlErr.URL),
+			Err: sanitizeTransportError(urlErr.Err),
+		}
+	}
+	return err
+}
+
 func fetchListBytes(ctx context.Context, cfg clientConfig, rawURI string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	safeURI := redactURI(rawURI)
+	safeURI := RedactURI(rawURI)
 	parsed, err := url.Parse(rawURI)
 	if err != nil || parsed.Host == "" {
 		return nil, &LoadError{
@@ -148,7 +213,6 @@ func fetchListBytes(ctx context.Context, cfg clientConfig, rawURI string) ([]byt
 			Cause:    ErrInvalidURI,
 			Source:   safeURI,
 			Message:  fmt.Sprintf("invalid URI %q", safeURI),
-			Err:      err,
 		}
 	}
 	scheme := strings.ToLower(parsed.Scheme)
@@ -161,14 +225,16 @@ func fetchListBytes(ctx context.Context, cfg clientConfig, rawURI string) ([]byt
 		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURI, nil)
+	reqCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURI, nil)
 	if err != nil {
 		return nil, &LoadError{
 			Category: ErrUnableToLoadResource,
 			Cause:    ErrInvalidURI,
 			Source:   safeURI,
 			Message:  fmt.Sprintf("failed to build request for %q", safeURI),
-			Err:      err,
 		}
 	}
 	if cfg.userAgent != "" {
@@ -182,12 +248,12 @@ func fetchListBytes(ctx context.Context, cfg clientConfig, rawURI string) ([]byt
 			Cause:    ErrUnavailableService,
 			Source:   safeURI,
 			Message:  fmt.Sprintf("could not access URI %q", safeURI),
-			Err:      err,
+			Err:      sanitizeTransportError(err),
 		}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &LoadError{
 			Category:   ErrUnableToLoadResource,
 			Cause:      ErrUnexpectedStatusCode,
@@ -217,11 +283,18 @@ func (c *RulesClient) Get(ctx context.Context, uri string) (*Rules, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseRulesBytes(raw)
+	return c.parseRaw(raw)
 }
 
 func (c *RulesClient) fetchRaw(ctx context.Context, uri string) ([]byte, error) {
 	return fetchListBytes(ctx, c.cfg, uri)
+}
+
+func (c *RulesClient) parseRaw(raw []byte) (*Rules, error) {
+	return parseRulesBytesWithConfig(raw, loadConfig{
+		maxBytes:              c.cfg.maxBytes,
+		requirePrivateSection: c.cfg.requirePrivateSection,
+	})
 }
 
 // TopLevelDomainsClient fetches and parses IANA Root Zone TLD lists over HTTP
@@ -248,18 +321,90 @@ func (c *TopLevelDomainsClient) fetchRaw(ctx context.Context, uri string) ([]byt
 	return fetchListBytes(ctx, c.cfg, uri)
 }
 
-func storageCacheKey(prefix, uri string) string {
-	sum := sha256.Sum256([]byte(strings.ToLower(uri)))
+// storageCacheKey derives a fixed-length SHA-256 cache key normalizing only scheme and host
+// to lowercase while preserving case-sensitive path and query components.
+func storageCacheKey(prefix, rawURI string) string {
+	canonical := rawURI
+	if u, err := url.Parse(rawURI); err == nil && u.Host != "" {
+		u.Scheme = strings.ToLower(u.Scheme)
+		u.Host = strings.ToLower(u.Host)
+		canonical = u.String()
+	}
+	sum := sha256.Sum256([]byte(canonical))
 	return prefix + hex.EncodeToString(sum[:])
+}
+
+const cacheEnvelopePrefix = "pdp-hmac-v1:"
+
+func sealCachePayload(key, cacheKey, payload []byte) []byte {
+	if len(key) == 0 {
+		return payload
+	}
+	mac := computeCacheMAC(key, cacheKey, payload)
+	out := make([]byte, 0, len(cacheEnvelopePrefix)+64+1+len(payload))
+	out = append(out, cacheEnvelopePrefix...)
+	out = append(out, mac...)
+	out = append(out, '\n')
+	out = append(out, payload...)
+	return out
+}
+
+func openCachePayload(key, cacheKey, stored []byte) ([]byte, bool) {
+	if len(key) == 0 {
+		return stored, true
+	}
+	headerLen := len(cacheEnvelopePrefix) + 64 + 1
+	if len(stored) < headerLen || !bytes.HasPrefix(stored, []byte(cacheEnvelopePrefix)) || stored[headerLen-1] != '\n' {
+		return nil, false
+	}
+	gotMAC := stored[len(cacheEnvelopePrefix) : headerLen-1]
+	payload := stored[headerLen:]
+	wantMAC := computeCacheMAC(key, cacheKey, payload)
+	if !hmac.Equal(gotMAC, wantMAC) {
+		return nil, false
+	}
+	return payload, true
+}
+
+func computeCacheMAC(key, cacheKey, payload []byte) []byte {
+	h := hmac.New(sha256.New, key)
+	h.Write(cacheKey)
+	h.Write([]byte{0})
+	h.Write(payload)
+	sum := h.Sum(nil)
+	dst := make([]byte, hex.EncodedLen(len(sum)))
+	hex.Encode(dst, sum)
+	return dst
+}
+
+type keyLocks struct {
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
+}
+
+func (k *keyLocks) lock(key string) func() {
+	k.mu.Lock()
+	if k.locks == nil {
+		k.locks = make(map[string]*sync.Mutex)
+	}
+	m, ok := k.locks[key]
+	if !ok {
+		m = &sync.Mutex{}
+		k.locks[key] = m
+	}
+	k.mu.Unlock()
+	m.Lock()
+	return m.Unlock
 }
 
 // RulesStorage retrieves, validates, and caches Public Suffix Lists
 // (PHP: Pdp\Storage\RulesStorage).
 type RulesStorage struct {
-	cache  Cache
-	client *RulesClient
-	prefix string
-	ttl    time.Duration
+	cache   Cache
+	client  *RulesClient
+	prefix  string
+	ttl     time.Duration
+	keyLock keyLocks
 }
 
 // NewRulesStorage creates a cache-backed Public Suffix List storage.
@@ -276,36 +421,77 @@ func NewRulesStorage(cache Cache, client *RulesClient, prefix string, ttl time.D
 }
 
 // Get returns the Public Suffix List for uri, reading from cache first and falling back
-// to HTTP fetch on miss or corrupt cached payload (PHP: RulesStorage::get).
+// to HTTP fetch on miss or corrupt/unauthenticated cached payload (PHP: RulesStorage::get).
+// Concurrent misses for the same URI are coalesced.
 func (s *RulesStorage) Get(ctx context.Context, uri string) (*Rules, error) {
 	key := storageCacheKey(s.prefix, uri)
-	if s.cache != nil {
-		if raw, ok, err := s.cache.Get(ctx, key); err == nil && ok {
-			if int64(len(raw)) <= s.client.cfg.maxBytes {
-				if parsed, parseErr := parseRulesBytes(raw); parseErr == nil {
-					return parsed, nil
-				}
-			}
-			// Corrupt or oversized cache entry: purge and refetch, matching PHP Psr16Cache::fetch.
-			_ = s.cache.Delete(ctx, key)
-		}
+	if parsed, ok := s.tryCache(ctx, key); ok {
+		return parsed, nil
 	}
-	return s.Refresh(ctx, uri)
-}
 
-// Refresh fetches a fresh Public Suffix List from uri, validates it before updating the cache,
-// and returns the parsed Rules.
-func (s *RulesStorage) Refresh(ctx context.Context, uri string) (*Rules, error) {
+	unlock := s.keyLock.lock(key)
+	defer unlock()
+
+	// Re-check cache after acquiring per-key lock so coalesced callers reuse a fresh fill.
+	if parsed, ok := s.tryCache(ctx, key); ok {
+		return parsed, nil
+	}
+
 	raw, err := s.client.fetchRaw(ctx, uri)
 	if err != nil {
 		return nil, err
 	}
-	parsed, err := parseRulesBytes(raw)
+	parsed, err := s.client.parseRaw(raw)
 	if err != nil {
 		return nil, err
 	}
 	if s.cache != nil {
-		_ = s.cache.Set(ctx, storageCacheKey(s.prefix, uri), raw, s.ttl)
+		sealed := sealCachePayload(s.client.cfg.cacheHMACKey, []byte(key), raw)
+		_ = s.cache.Set(ctx, key, sealed, s.ttl)
+	}
+	return parsed, nil
+}
+
+func (s *RulesStorage) tryCache(ctx context.Context, key string) (*Rules, bool) {
+	if s.cache == nil {
+		return nil, false
+	}
+	stored, ok, err := s.cache.Get(ctx, key)
+	if err != nil || !ok {
+		return nil, false
+	}
+	raw, authentic := openCachePayload(s.client.cfg.cacheHMACKey, []byte(key), stored)
+	if !authentic || int64(len(raw)) > s.client.cfg.maxBytes {
+		return nil, false
+	}
+	parsed, parseErr := s.client.parseRaw(raw)
+	if parseErr != nil {
+		return nil, false
+	}
+	return parsed, true
+}
+
+// Refresh fetches a fresh Public Suffix List from uri, validates it before updating the cache,
+// and returns the parsed Rules. Cache write errors are returned to the caller so operators and
+// scheduled refresh commands detect failed publication.
+func (s *RulesStorage) Refresh(ctx context.Context, uri string) (*Rules, error) {
+	key := storageCacheKey(s.prefix, uri)
+	unlock := s.keyLock.lock(key)
+	defer unlock()
+
+	raw, err := s.client.fetchRaw(ctx, uri)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := s.client.parseRaw(raw)
+	if err != nil {
+		return nil, err
+	}
+	if s.cache != nil {
+		sealed := sealCachePayload(s.client.cfg.cacheHMACKey, []byte(key), raw)
+		if setErr := s.cache.Set(ctx, key, sealed, s.ttl); setErr != nil {
+			return parsed, fmt.Errorf("domainparser: failed to store refreshed public suffix list in cache: %w", setErr)
+		}
 	}
 	return parsed, nil
 }
@@ -315,16 +501,20 @@ func (s *RulesStorage) Delete(ctx context.Context, uri string) error {
 	if s.cache == nil {
 		return nil
 	}
-	return s.cache.Delete(ctx, storageCacheKey(s.prefix, uri))
+	key := storageCacheKey(s.prefix, uri)
+	unlock := s.keyLock.lock(key)
+	defer unlock()
+	return s.cache.Delete(ctx, key)
 }
 
 // TopLevelDomainsStorage retrieves, validates, and caches IANA Root Zone TLD lists
 // (PHP: Pdp\Storage\TopLevelDomainsStorage).
 type TopLevelDomainsStorage struct {
-	cache  Cache
-	client *TopLevelDomainsClient
-	prefix string
-	ttl    time.Duration
+	cache   Cache
+	client  *TopLevelDomainsClient
+	prefix  string
+	ttl     time.Duration
+	keyLock keyLocks
 }
 
 // NewTopLevelDomainsStorage creates a cache-backed IANA TLD list storage.
@@ -341,25 +531,21 @@ func NewTopLevelDomainsStorage(cache Cache, client *TopLevelDomainsClient, prefi
 }
 
 // Get returns the IANA TLD list for uri, reading from cache first and falling back
-// to HTTP fetch on miss or corrupt cached payload (PHP: TopLevelDomainsStorage::get).
+// to HTTP fetch on miss or corrupt/unauthenticated cached payload
+// (PHP: TopLevelDomainsStorage::get). Concurrent misses for the same URI are coalesced.
 func (s *TopLevelDomainsStorage) Get(ctx context.Context, uri string) (*TopLevelDomains, error) {
 	key := storageCacheKey(s.prefix, uri)
-	if s.cache != nil {
-		if raw, ok, err := s.cache.Get(ctx, key); err == nil && ok {
-			if int64(len(raw)) <= s.client.cfg.maxBytes {
-				if parsed, parseErr := parseTopLevelDomainsBytes(raw); parseErr == nil {
-					return parsed, nil
-				}
-			}
-			_ = s.cache.Delete(ctx, key)
-		}
+	if parsed, ok := s.tryCache(ctx, key); ok {
+		return parsed, nil
 	}
-	return s.Refresh(ctx, uri)
-}
 
-// Refresh fetches a fresh IANA TLD list from uri, validates it before updating the cache,
-// and returns the parsed TopLevelDomains.
-func (s *TopLevelDomainsStorage) Refresh(ctx context.Context, uri string) (*TopLevelDomains, error) {
+	unlock := s.keyLock.lock(key)
+	defer unlock()
+
+	if parsed, ok := s.tryCache(ctx, key); ok {
+		return parsed, nil
+	}
+
 	raw, err := s.client.fetchRaw(ctx, uri)
 	if err != nil {
 		return nil, err
@@ -369,7 +555,51 @@ func (s *TopLevelDomainsStorage) Refresh(ctx context.Context, uri string) (*TopL
 		return nil, err
 	}
 	if s.cache != nil {
-		_ = s.cache.Set(ctx, storageCacheKey(s.prefix, uri), raw, s.ttl)
+		sealed := sealCachePayload(s.client.cfg.cacheHMACKey, []byte(key), raw)
+		_ = s.cache.Set(ctx, key, sealed, s.ttl)
+	}
+	return parsed, nil
+}
+
+func (s *TopLevelDomainsStorage) tryCache(ctx context.Context, key string) (*TopLevelDomains, bool) {
+	if s.cache == nil {
+		return nil, false
+	}
+	stored, ok, err := s.cache.Get(ctx, key)
+	if err != nil || !ok {
+		return nil, false
+	}
+	raw, authentic := openCachePayload(s.client.cfg.cacheHMACKey, []byte(key), stored)
+	if !authentic || int64(len(raw)) > s.client.cfg.maxBytes {
+		return nil, false
+	}
+	parsed, parseErr := parseTopLevelDomainsBytes(raw)
+	if parseErr != nil {
+		return nil, false
+	}
+	return parsed, true
+}
+
+// Refresh fetches a fresh IANA TLD list from uri, validates it before updating the cache,
+// and returns the parsed TopLevelDomains. Cache write errors are returned to the caller.
+func (s *TopLevelDomainsStorage) Refresh(ctx context.Context, uri string) (*TopLevelDomains, error) {
+	key := storageCacheKey(s.prefix, uri)
+	unlock := s.keyLock.lock(key)
+	defer unlock()
+
+	raw, err := s.client.fetchRaw(ctx, uri)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := parseTopLevelDomainsBytes(raw)
+	if err != nil {
+		return nil, err
+	}
+	if s.cache != nil {
+		sealed := sealCachePayload(s.client.cfg.cacheHMACKey, []byte(key), raw)
+		if setErr := s.cache.Set(ctx, key, sealed, s.ttl); setErr != nil {
+			return parsed, fmt.Errorf("domainparser: failed to store refreshed TLD list in cache: %w", setErr)
+		}
 	}
 	return parsed, nil
 }
@@ -379,7 +609,10 @@ func (s *TopLevelDomainsStorage) Delete(ctx context.Context, uri string) error {
 	if s.cache == nil {
 		return nil
 	}
-	return s.cache.Delete(ctx, storageCacheKey(s.prefix, uri))
+	key := storageCacheKey(s.prefix, uri)
+	unlock := s.keyLock.lock(key)
+	defer unlock()
+	return s.cache.Delete(ctx, key)
 }
 
 // StorageFactory constructs cache-backed PSL and IANA storages sharing one Cache and HTTP config

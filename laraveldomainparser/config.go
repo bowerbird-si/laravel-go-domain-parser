@@ -3,6 +3,7 @@ package laraveldomainparser
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -37,9 +38,20 @@ type Config struct {
 	// When non-empty, TopLevelDomains are loaded from disk instead of HTTP/cache.
 	// Relative paths resolve against App.BasePath. Set by DOMAIN_PARSER_TLD_PATH.
 	TopLevelDomainListPath string
-	// UseBundledFallback falls back to the bundled PSL and IANA snapshots when cache and remote
-	// fetch fail. Set by DOMAIN_PARSER_BUNDLED_FALLBACK (default: true).
+	// UseBundledFallback falls back to the bundled PSL and IANA snapshots on cold start when
+	// remote fetch fails and no local file path is configured. An already-loaded in-memory
+	// snapshot is never rolled back to the older bundled snapshot on transient reload errors.
+	// Set by DOMAIN_PARSER_BUNDLED_FALLBACK (default: true).
 	UseBundledFallback bool
+	// UseBundledFallbackForLocalPath permits falling back to the bundled snapshot on cold start
+	// when PublicSuffixListPath or TopLevelDomainListPath cannot be opened or parsed.
+	// Defaults to false so explicit local policy overrides fail closed unless opted in.
+	// Set by DOMAIN_PARSER_LOCAL_BUNDLED_FALLBACK (default: false).
+	UseBundledFallbackForLocalPath bool
+	// RequireCompletePSL requires both ICANN and PRIVATE sections (each non-empty) when
+	// loading remote, cached, or local Public Suffix Lists so truncated responses cannot strip
+	// private tenant boundaries. Set by DOMAIN_PARSER_REQUIRE_COMPLETE_PSL (default: true).
+	RequireCompletePSL bool
 	// CacheEnabled enables storing fetched list bytes in Laravel's cache store.
 	// Set by DOMAIN_PARSER_CACHE_ENABLED (default: true).
 	CacheEnabled bool
@@ -49,11 +61,17 @@ type Config struct {
 	// CachePrefix prefixes cache keys created by the package.
 	// Set by DOMAIN_PARSER_CACHE_PREFIX (default: "domain_parser:").
 	CachePrefix string
+	// CacheHMACKey optionally authenticates cached list payloads with HMAC-SHA256 bound to
+	// each cache key. Set this when the cache backend is shared with untrusted writers.
+	// Set by DOMAIN_PARSER_CACHE_HMAC_KEY.
+	CacheHMACKey []byte
 	// CacheTTL controls how long fetched lists remain cached.
 	// Set by DOMAIN_PARSER_CACHE_TTL (default: 24h).
 	CacheTTL time.Duration
 	// RefreshInterval controls how often in-memory parsed lists check cache/source again.
 	// 0 keeps the loaded snapshot in memory until Refresh or Forget is called.
+	// Set a positive duration (e.g. 5m) on long-lived web workers when refreshing via the
+	// scheduled domain-parser:refresh command so workers pick up updated cached snapshots.
 	// Set by DOMAIN_PARSER_REFRESH_INTERVAL (default: 0).
 	RefreshInterval time.Duration
 	// HTTPTimeout bounds each remote list fetch.
@@ -65,7 +83,11 @@ type Config struct {
 	// Message is the default validation failure message for ValidDomain rules.
 	Message string
 
-	// HTTPClient overrides the HTTP client used for remote list refreshes.
+	// HTTPTransport overrides the underlying http.RoundTripper while keeping the package's
+	// timeout and redirect-refusal protections intact (preferred over HTTPClient).
+	HTTPTransport http.RoundTripper
+	// HTTPClient overrides the HTTP client used for remote list refreshes. Standard *http.Client
+	// values are shallow-cloned with redirect refusal and HTTPTimeout enforced.
 	HTTPClient domainparser.HTTPDoer
 	// Cache overrides the cache backend (otherwise the Laravel cache store is bridged).
 	Cache domainparser.Cache
@@ -76,16 +98,18 @@ type Config struct {
 // DefaultConfig reads configuration from env with safe defaults.
 func DefaultConfig(env *config.Env, app config.App) Config {
 	cfg := Config{
-		PublicSuffixListURI:   domainparser.PublicSuffixListURI,
-		TopLevelDomainListURI: domainparser.TopLevelDomainListURI,
-		UseBundledFallback:    true,
-		CacheEnabled:          true,
-		CachePrefix:           DefaultCachePrefix,
-		CacheTTL:              DefaultCacheTTL,
-		RefreshInterval:       0,
-		HTTPTimeout:           domainparser.DefaultHTTPTimeout,
-		MaxListBytes:          domainparser.DefaultMaxListBytes,
-		Message:               DefaultMessage,
+		PublicSuffixListURI:            domainparser.PublicSuffixListURI,
+		TopLevelDomainListURI:          domainparser.TopLevelDomainListURI,
+		UseBundledFallback:             true,
+		UseBundledFallbackForLocalPath: false,
+		RequireCompletePSL:             true,
+		CacheEnabled:                   true,
+		CachePrefix:                    DefaultCachePrefix,
+		CacheTTL:                       DefaultCacheTTL,
+		RefreshInterval:                0,
+		HTTPTimeout:                    domainparser.DefaultHTTPTimeout,
+		MaxListBytes:                   domainparser.DefaultMaxListBytes,
+		Message:                        DefaultMessage,
 	}
 	if env == nil {
 		return cfg
@@ -96,9 +120,14 @@ func DefaultConfig(env *config.Env, app config.App) Config {
 	cfg.PublicSuffixListPath = env.String("DOMAIN_PARSER_PSL_PATH", "")
 	cfg.TopLevelDomainListPath = env.String("DOMAIN_PARSER_TLD_PATH", "")
 	cfg.UseBundledFallback = env.Bool("DOMAIN_PARSER_BUNDLED_FALLBACK", cfg.UseBundledFallback)
+	cfg.UseBundledFallbackForLocalPath = env.Bool("DOMAIN_PARSER_LOCAL_BUNDLED_FALLBACK", cfg.UseBundledFallbackForLocalPath)
+	cfg.RequireCompletePSL = env.Bool("DOMAIN_PARSER_REQUIRE_COMPLETE_PSL", cfg.RequireCompletePSL)
 	cfg.CacheEnabled = env.Bool("DOMAIN_PARSER_CACHE_ENABLED", cfg.CacheEnabled)
 	cfg.CacheStore = env.String("DOMAIN_PARSER_CACHE_STORE", "")
 	cfg.CachePrefix = env.String("DOMAIN_PARSER_CACHE_PREFIX", cfg.CachePrefix)
+	if hmacKey := env.String("DOMAIN_PARSER_CACHE_HMAC_KEY", ""); hmacKey != "" {
+		cfg.CacheHMACKey = []byte(hmacKey)
+	}
 	cfg.CacheTTL = readDuration(env, "DOMAIN_PARSER_CACHE_TTL", cfg.CacheTTL, false)
 	cfg.RefreshInterval = readDuration(env, "DOMAIN_PARSER_REFRESH_INTERVAL", cfg.RefreshInterval, true)
 	cfg.HTTPTimeout = readDuration(env, "DOMAIN_PARSER_HTTP_TIMEOUT", cfg.HTTPTimeout, false)
@@ -164,13 +193,14 @@ func validateListURI(field, raw string, allowHTTP bool) error {
 	if raw == "" {
 		return fmt.Errorf("%s cannot be empty when no local file path is set", field)
 	}
+	safe := domainparser.RedactURI(raw)
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Host == "" {
-		return fmt.Errorf("%s is not a valid URL: %q", field, raw)
+		return fmt.Errorf("%s is not a valid URL: %q", field, safe)
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "https" && !(allowHTTP && scheme == "http") {
-		return fmt.Errorf("%s must use https scheme: %q", field, raw)
+		return fmt.Errorf("%s must use https scheme: %q", field, safe)
 	}
 	return nil
 }

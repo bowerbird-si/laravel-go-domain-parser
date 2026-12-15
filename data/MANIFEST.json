@@ -12,7 +12,7 @@
   "iana_tlds": {
     "file": "data/tlds-alpha-by-domain.txt",
     "source_url": "https://data.iana.org/TLD/tlds-alpha-by-domain.txt",
-    "license": "CC0-1.0",
+    "terms": "Factual registry data published by IANA/PTI (https://www.iana.org/domains/root/files; https://www.iana.org/help/licensing-terms)",
     "version": "2026121500",
     "last_updated": "Tue Dec 15 07:07:01 2026 UTC",
     "bytes": 9512,
@@ -20,7 +20,8 @@
   },
   "psl_test_vectors": {
     "file": "testdata/test_psl.txt",
-    "source_url": "https://raw.githubusercontent.com/publicsuffix/list/main/tests/test_psl.txt",
+    "source_url": "https://raw.githubusercontent.com/publicsuffix/list/52389f110536e0a394bb64e93ed532183506f2da/tests/test_psl.txt",
+    "commit": "52389f110536e0a394bb64e93ed532183506f2da",
     "license": "CC0-1.0",
     "bytes": 4308,
     "sha256": "8f50ad958916d6a8f79fba2363501475571acce752757f9126fe9d2f17dd920d"

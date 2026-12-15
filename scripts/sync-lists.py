@@ -13,9 +13,11 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import pathlib
 import re
 import sys
+import tempfile
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -24,7 +26,7 @@ TESTDATA_DIR = ROOT / "testdata"
 
 PSL_URL = "https://publicsuffix.org/list/public_suffix_list.dat"
 IANA_URL = "https://data.iana.org/TLD/tlds-alpha-by-domain.txt"
-PSL_TEST_VECTORS_URL = "https://raw.githubusercontent.com/publicsuffix/list/main/tests/test_psl.txt"
+PSL_TEST_VECTORS_TEMPLATE = "https://raw.githubusercontent.com/publicsuffix/list/{commit}/tests/test_psl.txt"
 
 MAX_BYTES = 10 * 1024 * 1024
 
@@ -51,40 +53,69 @@ def parse_psl_metadata(raw: bytes) -> dict[str, str]:
     text = raw.decode("utf-8")
     version_match = re.search(r"^// VERSION:\s*(\S+)", text, re.MULTILINE)
     commit_match = re.search(r"^// COMMIT:\s*([0-9a-fA-F]{40})", text, re.MULTILINE)
-    if "// ===BEGIN ICANN DOMAINS===" not in text or "// ===BEGIN PRIVATE DOMAINS===" not in text:
-        raise RuntimeError("PSL snapshot missing ICANN or PRIVATE section markers")
+    required_markers = (
+        "// ===BEGIN ICANN DOMAINS===",
+        "// ===END ICANN DOMAINS===",
+        "// ===BEGIN PRIVATE DOMAINS===",
+        "// ===END PRIVATE DOMAINS===",
+    )
+    for marker in required_markers:
+        if marker not in text:
+            raise RuntimeError(f"PSL snapshot missing marker: {marker}")
+    commit = commit_match.group(1) if commit_match else ""
+    if not commit:
+        raise RuntimeError("PSL snapshot missing immutable COMMIT header")
     return {
         "version": version_match.group(1) if version_match else "",
-        "commit": commit_match.group(1) if commit_match else "",
+        "commit": commit,
     }
 
 
 def parse_iana_metadata(raw: bytes) -> dict[str, str]:
     text = raw.decode("utf-8")
-    first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    first_line = lines[0] if lines else ""
     match = re.match(r"^# Version (\d+), Last Updated (.+)$", first_line)
     if not match:
         raise RuntimeError(f"unexpected IANA TLD header line: {first_line!r}")
+    records = [line for line in lines[1:] if not line.startswith("#")]
+    if not records:
+        raise RuntimeError("IANA TLD snapshot contains zero records")
     return {
         "version": match.group(1),
         "last_updated": match.group(2),
     }
 
 
+def atomic_write(path: pathlib.Path, content: bytes) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def main() -> int:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     TESTDATA_DIR.mkdir(parents=True, exist_ok=True)
 
+    # Fetch and validate all three snapshots before replacing any file on disk.
     psl_bytes = fetch(PSL_URL)
     psl_meta = parse_psl_metadata(psl_bytes)
-    (DATA_DIR / "public_suffix_list.dat").write_bytes(psl_bytes)
 
     iana_bytes = fetch(IANA_URL)
     iana_meta = parse_iana_metadata(iana_bytes)
-    (DATA_DIR / "tlds-alpha-by-domain.txt").write_bytes(iana_bytes)
 
-    vectors_bytes = fetch(PSL_TEST_VECTORS_URL)
-    (TESTDATA_DIR / "test_psl.txt").write_bytes(vectors_bytes)
+    vectors_url = PSL_TEST_VECTORS_TEMPLATE.format(commit=psl_meta["commit"])
+    vectors_bytes = fetch(vectors_url)
+    if b"checkPublicSuffix(" not in vectors_bytes:
+        raise RuntimeError("PSL test vectors file did not contain checkPublicSuffix vectors")
 
     manifest = {
         "synced_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -100,7 +131,7 @@ def main() -> int:
         "iana_tlds": {
             "file": "data/tlds-alpha-by-domain.txt",
             "source_url": IANA_URL,
-            "license": "CC0-1.0",
+            "terms": "Factual registry data published by IANA/PTI (https://www.iana.org/domains/root/files; https://www.iana.org/help/licensing-terms)",
             "version": iana_meta["version"],
             "last_updated": iana_meta["last_updated"],
             "bytes": len(iana_bytes),
@@ -108,13 +139,20 @@ def main() -> int:
         },
         "psl_test_vectors": {
             "file": "testdata/test_psl.txt",
-            "source_url": PSL_TEST_VECTORS_URL,
+            "source_url": vectors_url,
+            "commit": psl_meta["commit"],
             "license": "CC0-1.0",
             "bytes": len(vectors_bytes),
             "sha256": sha256_hex(vectors_bytes),
         },
     }
-    (DATA_DIR / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+
+    # Atomically replace targets only after every fetch and validation check succeeded.
+    atomic_write(DATA_DIR / "public_suffix_list.dat", psl_bytes)
+    atomic_write(DATA_DIR / "tlds-alpha-by-domain.txt", iana_bytes)
+    atomic_write(TESTDATA_DIR / "test_psl.txt", vectors_bytes)
+    atomic_write(DATA_DIR / "MANIFEST.json", manifest_bytes)
     print(json.dumps(manifest, indent=2))
     return 0
 

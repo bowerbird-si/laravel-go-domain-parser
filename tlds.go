@@ -29,8 +29,17 @@ func ParseTopLevelDomains(content string) (*TopLevelDomains, error) {
 }
 
 // TopLevelDomainsFromString parses an IANA Root Zone TLD list from a string
-// (PHP: TopLevelDomains::fromString).
-func TopLevelDomainsFromString(content string) (*TopLevelDomains, error) {
+// (PHP: TopLevelDomains::fromString), enforcing DefaultMaxListBytes (or WithMaxListBytes).
+func TopLevelDomainsFromString(content string, opts ...LoadOption) (*TopLevelDomains, error) {
+	cfg := resolveLoadConfig(opts)
+	if int64(len(content)) > cfg.maxBytes {
+		return nil, &LoadError{
+			Category: ErrUnableToLoadResource,
+			Cause:    ErrListTooLarge,
+			Source:   "string",
+			Message:  fmt.Sprintf("top-level domain list exceeds maximum size of %d bytes", cfg.maxBytes),
+		}
+	}
 	return parseTopLevelDomainsBytes([]byte(content))
 }
 
@@ -66,6 +75,7 @@ func parseTopLevelDomainsBytes(content []byte) (*TopLevelDomains, error) {
 		lastUpdated time.Time
 		records     = make(map[string]struct{})
 		order       = make([]string, 0, 128)
+		parsedLines int
 	)
 
 	for scanner.Scan() {
@@ -93,6 +103,15 @@ func parseTopLevelDomainsBytes(content []byte) (*TopLevelDomains, error) {
 			}
 		}
 
+		parsedLines++
+		if parsedLines > MaxTLDCount {
+			return nil, &LoadError{
+				Category: ErrUnableToLoadTopLevelDomainList,
+				Cause:    ErrListTooLarge,
+				Message:  fmt.Sprintf("top-level domain list exceeds maximum of %d entries", MaxTLDCount),
+			}
+		}
+
 		suffix, err := SuffixFromIANA(line)
 		if err != nil {
 			return nil, &LoadError{
@@ -113,13 +132,6 @@ func parseTopLevelDomainsBytes(content []byte) (*TopLevelDomains, error) {
 		}
 		key := asciiSuffix.String()
 		if _, exists := records[key]; !exists {
-			if len(records) >= MaxTLDCount {
-				return nil, &LoadError{
-					Category: ErrUnableToLoadTopLevelDomainList,
-					Cause:    ErrListTooLarge,
-					Message:  fmt.Sprintf("top-level domain list exceeds maximum of %d entries", MaxTLDCount),
-				}
-			}
 			records[key] = struct{}{}
 			order = append(order, key)
 		}
@@ -131,7 +143,7 @@ func parseTopLevelDomainsBytes(content []byte) (*TopLevelDomains, error) {
 			Err:      err,
 		}
 	}
-	if !hasHeader {
+	if !hasHeader || len(records) == 0 {
 		return nil, &LoadError{
 			Category: ErrUnableToLoadTopLevelDomainList,
 			Message:  "invalid content: top-level domain list conversion failed",

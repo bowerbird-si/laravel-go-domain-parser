@@ -83,29 +83,41 @@ func (e *SyntaxError) Unwrap() []error {
 	return errs
 }
 
+const maxErrorHostBytes = 128
+
+func boundErrorHost(host string) string {
+	if len(host) <= maxErrorHostBytes {
+		return host
+	}
+	return host[:maxErrorHostBytes] + "...(truncated)"
+}
+
 func syntaxInvalidCharacters(host string) error {
+	h := boundErrorHost(host)
 	return &SyntaxError{
-		Host:    host,
-		Message: fmt.Sprintf("the host %q is invalid: it contains invalid characters", host),
+		Host:    h,
+		Message: fmt.Sprintf("the host %q is invalid: it contains invalid characters", h),
 		Cause:   ErrInvalidCharacters,
 	}
 }
 
 func syntaxMalformed(host string) error {
+	h := boundErrorHost(host)
 	return &SyntaxError{
-		Host:    host,
-		Message: fmt.Sprintf("the host %q is malformed; verify its length and characters", host),
+		Host:    h,
+		Message: fmt.Sprintf("the host %q is malformed; verify its length and characters", h),
 		Cause:   ErrMalformedHost,
 	}
 }
 
 func syntaxIDNA(host string, info *IDNAInfo, cause error) error {
-	msg := fmt.Sprintf("the host %q is invalid for IDNA conversion", host)
+	h := boundErrorHost(host)
+	msg := fmt.Sprintf("the host %q is invalid for IDNA conversion", h)
 	if cause != nil {
 		msg = fmt.Sprintf("%s: %v", msg, cause)
 	}
 	return &SyntaxError{
-		Host:     host,
+		Host:     h,
 		Message:  msg,
 		Cause:    ErrIDNA,
 		IDNAInfo: info,
@@ -113,29 +125,32 @@ func syntaxIDNA(host string, info *IDNAInfo, cause error) error {
 }
 
 func syntaxInvalidSuffix(suffix string, section string) error {
-	msg := fmt.Sprintf("the suffix %q is invalid", suffix)
+	s := boundErrorHost(suffix)
+	msg := fmt.Sprintf("the suffix %q is invalid", s)
 	if section != "" {
-		msg = fmt.Sprintf("the suffix %q is an invalid %s suffix", suffix, section)
+		msg = fmt.Sprintf("the suffix %q is an invalid %s suffix", s, section)
 	}
 	return &SyntaxError{
-		Host:    suffix,
+		Host:    s,
 		Message: msg,
 		Cause:   ErrInvalidSuffix,
 	}
 }
 
 func syntaxUnsupportedType(host string) error {
+	h := boundErrorHost(host)
 	return &SyntaxError{
-		Host:    host,
-		Message: fmt.Sprintf("the domain %q is invalid: IP addresses are not domain names", host),
+		Host:    h,
+		Message: fmt.Sprintf("the domain %q is invalid: IP addresses are not domain names", h),
 		Cause:   ErrUnsupportedType,
 	}
 }
 
 func syntaxInvalidLabelKey(host string, key int) error {
+	h := boundErrorHost(host)
 	return &SyntaxError{
-		Host:    host,
-		Message: fmt.Sprintf("the label key %d is invalid for domain %q", key, host),
+		Host:    h,
+		Message: fmt.Sprintf("the label key %d is invalid for domain %q", key, h),
 		Cause:   ErrInvalidLabelKey,
 	}
 }

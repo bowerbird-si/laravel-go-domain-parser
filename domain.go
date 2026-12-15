@@ -70,22 +70,26 @@ func parseDomain(input string, mode IDNAMode, allowIPv4 bool) (Domain, error) {
 	if input == "" {
 		return Domain{value: "", present: true, mode: mode, allowIPv4: allowIPv4}, nil
 	}
-	if isIPv4(input) {
+	if isWHATWGIPv4(input) {
 		if !allowIPv4 {
 			return Domain{}, syntaxUnsupportedType(input)
 		}
-		return Domain{value: input, present: true, mode: mode, allowIPv4: true}, nil
+		if isIPv4(input) {
+			return Domain{value: input, present: true, mode: mode, allowIPv4: true}, nil
+		}
 	}
 
 	decoded, ok := decodeNonASCIIPercent(input)
 	if !ok || !utf8.ValidString(decoded) {
 		return Domain{}, syntaxMalformed(input)
 	}
-	if isIPv4(decoded) {
+	if isWHATWGIPv4(decoded) {
 		if !allowIPv4 {
 			return Domain{}, syntaxUnsupportedType(decoded)
 		}
-		return Domain{value: decoded, present: true, mode: mode, allowIPv4: true}, nil
+		if isIPv4(decoded) {
+			return Domain{value: decoded, present: true, mode: mode, allowIPv4: true}, nil
+		}
 	}
 
 	if hasURIDelimiter(decoded) {
@@ -97,6 +101,9 @@ func parseDomain(input string, mode IDNAMode, allowIPv4 bool) (Domain, error) {
 			return Domain{}, syntaxMalformed(input)
 		}
 		lower := strings.ToLower(decoded)
+		if !allowIPv4 && isWHATWGIPv4(lower) {
+			return Domain{}, syntaxUnsupportedType(lower)
+		}
 		if strings.Contains(lower, "xn--") {
 			if _, err := idnaToASCII(lower, mode); err != nil {
 				return Domain{}, err
@@ -114,7 +121,7 @@ func parseDomain(input string, mode IDNAMode, allowIPv4 bool) (Domain, error) {
 	if err != nil {
 		return Domain{}, err
 	}
-	if !allowIPv4 && isIPv4(asciiInfo.Result()) {
+	if !allowIPv4 && isWHATWGIPv4(asciiInfo.Result()) {
 		return Domain{}, syntaxUnsupportedType(asciiInfo.Result())
 	}
 	uniInfo := idnaToUnicode(asciiInfo.Result(), mode)

@@ -113,4 +113,77 @@ func TestRulesParseErrorsAndBounds(t *testing.T) {
 	if _, err := domainparser.RulesFromReader(big, domainparser.WithMaxListBytes(64)); !errors.Is(err, domainparser.ErrListTooLarge) {
 		t.Fatalf("expected ErrListTooLarge, got %v", err)
 	}
+
+	// String constructors enforce byte bounds before parsing.
+	if _, err := domainparser.RulesFromString("// ===BEGIN ICANN DOMAINS===\n"+strings.Repeat("com\n", 100)+"// ===END ICANN DOMAINS===\n", domainparser.WithMaxListBytes(64)); !errors.Is(err, domainparser.ErrListTooLarge) {
+		t.Fatalf("expected ErrListTooLarge from RulesFromString, got %v", err)
+	}
+	if _, err := domainparser.TopLevelDomainsFromString("# Version 2026121500, Last Updated Tue Dec 15 07:07:01 2026 UTC\n"+strings.Repeat("COM\n", 100), domainparser.WithMaxListBytes(64)); !errors.Is(err, domainparser.ErrListTooLarge) {
+		t.Fatalf("expected ErrListTooLarge from TopLevelDomainsFromString, got %v", err)
+	}
+
+	// Empty, HTML, sectionless, unclosed, and missing-PRIVATE PSL payloads are rejected.
+	invalidSnapshots := []string{
+		"",
+		"<html><body>maintenance</body></html>",
+		"// ===BEGIN ICANN DOMAINS===\n// ===END ICANN DOMAINS===\n",
+		"// ===BEGIN ICANN DOMAINS===\ncom\n",
+		"// ===BEGIN ICANN DOMAINS===\ncom\n// ===END PRIVATE DOMAINS===\n",
+	}
+	for i, raw := range invalidSnapshots {
+		if _, err := domainparser.RulesFromString(raw); !errors.Is(err, domainparser.ErrUnableToLoadPublicSuffixList) {
+			t.Errorf("invalid snapshot #%d expected ErrUnableToLoadPublicSuffixList, got %v", i, err)
+		}
+	}
+	icannOnly := "// ===BEGIN ICANN DOMAINS===\ncom\n// ===END ICANN DOMAINS===\n"
+	if _, err := domainparser.RulesFromString(icannOnly, domainparser.WithRequirePrivateSection(true)); !errors.Is(err, domainparser.ErrUnableToLoadPublicSuffixList) {
+		t.Fatalf("expected ErrUnableToLoadPublicSuffixList when PRIVATE section is required, got %v", err)
+	}
+
+	// Interior and repeated wildcards are rejected per PSL grammar.
+	for _, badRule := range []string{"foo.*.com", "*.*.com", "a.*.b.com", "!foo.*.com"} {
+		psl := "// ===BEGIN ICANN DOMAINS===\ncom\n" + badRule + "\n// ===END ICANN DOMAINS===\n"
+		if _, err := domainparser.RulesFromString(psl); !errors.Is(err, domainparser.ErrUnableToLoadPublicSuffixList) {
+			t.Errorf("invalid wildcard rule %q expected ErrUnableToLoadPublicSuffixList, got %v", badRule, err)
+		}
+	}
+
+	// IANA header with zero records is rejected.
+	if _, err := domainparser.TopLevelDomainsFromString("# Version 2026121500, Last Updated Tue Dec 15 07:07:01 2026 UTC\n"); !errors.Is(err, domainparser.ErrUnableToLoadTopLevelDomainList) {
+		t.Fatalf("expected ErrUnableToLoadTopLevelDomainList for zero-record IANA list, got %v", err)
+	}
+}
+
+func TestRulesCrossSectionFormalAlgorithm(t *testing.T) {
+	// 1. Private-only PSL matches PRIVATE rules even when ICANN has zero matches.
+	privateOnly, err := domainparser.RulesFromString("// ===BEGIN PRIVATE DOMAINS===\ncustom.internal\n// ===END PRIVATE DOMAINS===\n")
+	if err != nil {
+		t.Fatalf("RulesFromString(privateOnly) failed: %v", err)
+	}
+	res, err := privateOnly.GetCookieDomain("app.custom.internal")
+	if err != nil {
+		t.Fatalf("GetCookieDomain(app.custom.internal) failed: %v", err)
+	}
+	if !res.Suffix().IsPrivate() || res.Suffix().String() != "custom.internal" || res.RegistrableDomain().String() != "app.custom.internal" {
+		t.Fatalf("unexpected private-only resolution: suffix=%q priv=%v reg=%q",
+			res.Suffix().String(), res.Suffix().IsPrivate(), res.RegistrableDomain().String())
+	}
+
+	// 2. Cross-section exception precedence: ICANN exception "!x.test" takes precedence
+	//    over exact PRIVATE rule "x.test" per Mozilla PSL Formal Algorithm.
+	cross, err := domainparser.RulesFromString(
+		"// ===BEGIN ICANN DOMAINS===\n*.test\n!x.test\n// ===END ICANN DOMAINS===\n" +
+			"// ===BEGIN PRIVATE DOMAINS===\nx.test\n// ===END PRIVATE DOMAINS===\n",
+	)
+	if err != nil {
+		t.Fatalf("RulesFromString(cross) failed: %v", err)
+	}
+	got, err := cross.GetCookieDomain("sub.x.test")
+	if err != nil {
+		t.Fatalf("GetCookieDomain(sub.x.test) failed: %v", err)
+	}
+	if !got.Suffix().IsICANN() || got.Suffix().String() != "test" || got.RegistrableDomain().String() != "x.test" {
+		t.Fatalf("expected ICANN exception !x.test to prevail (suffix=test reg=x.test), got suffix=%q icann=%v reg=%q",
+			got.Suffix().String(), got.Suffix().IsICANN(), got.RegistrableDomain().String())
+	}
 }

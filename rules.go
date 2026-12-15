@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 )
 
@@ -26,7 +25,8 @@ const (
 type LoadOption func(*loadConfig)
 
 type loadConfig struct {
-	maxBytes int64
+	maxBytes              int64
+	requirePrivateSection bool
 }
 
 func resolveLoadConfig(opts []LoadOption) loadConfig {
@@ -52,6 +52,14 @@ func WithMaxListBytes(limit int64) LoadOption {
 		if limit > 0 {
 			cfg.maxBytes = limit
 		}
+	}
+}
+
+// WithRequirePrivateSection requires a parsed Public Suffix List to contain both closed ICANN
+// and PRIVATE sections with at least one rule in each section.
+func WithRequirePrivateSection(require bool) LoadOption {
+	return func(cfg *loadConfig) {
+		cfg.requirePrivateSection = require
 	}
 }
 
@@ -98,9 +106,19 @@ func ParseRules(content string) (*Rules, error) {
 	return RulesFromString(content)
 }
 
-// RulesFromString parses a Public Suffix List from a string (PHP: Rules::fromString).
-func RulesFromString(content string) (*Rules, error) {
-	return parseRulesBytes([]byte(content))
+// RulesFromString parses a Public Suffix List from a string (PHP: Rules::fromString),
+// enforcing DefaultMaxListBytes (or WithMaxListBytes) and optional load policies.
+func RulesFromString(content string, opts ...LoadOption) (*Rules, error) {
+	cfg := resolveLoadConfig(opts)
+	if int64(len(content)) > cfg.maxBytes {
+		return nil, &LoadError{
+			Category: ErrUnableToLoadResource,
+			Cause:    ErrListTooLarge,
+			Source:   "string",
+			Message:  fmt.Sprintf("public suffix list exceeds maximum size of %d bytes", cfg.maxBytes),
+		}
+	}
+	return parseRulesBytesWithConfig([]byte(content), cfg)
 }
 
 // RulesFromReader reads and parses a Public Suffix List from r, enforcing DefaultMaxListBytes
@@ -111,18 +129,18 @@ func RulesFromReader(r io.Reader, opts ...LoadOption) (*Rules, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseRulesBytes(raw)
+	return parseRulesBytesWithConfig(raw, cfg)
 }
 
-// RulesFromFile reads and parses a Public Suffix List from a local file path (PHP: Rules::fromPath),
-// enforcing DefaultMaxListBytes (or WithMaxListBytes).
+// RulesFromFile reads and parses a Public Suffix List from a local regular file path
+// (PHP: Rules::fromPath), enforcing DefaultMaxListBytes (or WithMaxListBytes).
 func RulesFromFile(path string, opts ...LoadOption) (*Rules, error) {
 	cfg := resolveLoadConfig(opts)
 	raw, err := readLocalFileBounded(path, cfg.maxBytes)
 	if err != nil {
 		return nil, err
 	}
-	return parseRulesBytes(raw)
+	return parseRulesBytesWithConfig(raw, cfg)
 }
 
 func readBounded(r io.Reader, maxBytes int64, source string) ([]byte, error) {
@@ -156,55 +174,18 @@ func readBounded(r io.Reader, maxBytes int64, source string) ([]byte, error) {
 	return raw, nil
 }
 
-func readLocalFileBounded(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, &LoadError{
-			Category: ErrUnableToLoadResource,
-			Cause:    ErrInvalidURI,
-			Source:   path,
-			Message:  fmt.Sprintf("%q: failed to open resource: %v", path, err),
-			Err:      err,
-		}
-	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, &LoadError{
-			Category: ErrUnableToLoadResource,
-			Cause:    ErrInvalidURI,
-			Source:   path,
-			Message:  fmt.Sprintf("%q: failed to stat resource: %v", path, err),
-			Err:      err,
-		}
-	}
-	if info.IsDir() {
-		return nil, &LoadError{
-			Category: ErrUnableToLoadResource,
-			Cause:    ErrInvalidURI,
-			Source:   path,
-			Message:  fmt.Sprintf("%q: path is a directory", path),
-		}
-	}
-	if info.Mode().IsRegular() && info.Size() > maxBytes {
-		return nil, &LoadError{
-			Category: ErrUnableToLoadResource,
-			Cause:    ErrListTooLarge,
-			Source:   path,
-			Message:  fmt.Sprintf("%q: file size %d exceeds maximum size of %d bytes", path, info.Size(), maxBytes),
-		}
-	}
-	return readBounded(f, maxBytes, path)
+func parseRulesBytes(content []byte) (*Rules, error) {
+	return parseRulesBytesWithConfig(content, loadConfig{maxBytes: DefaultMaxListBytes})
 }
 
-func parseRulesBytes(content []byte) (*Rules, error) {
+func parseRulesBytesWithConfig(content []byte, cfg loadConfig) (*Rules, error) {
 	rules := &Rules{
 		icann:   newTrieNode(),
 		private: newTrieNode(),
 	}
 
 	section := SuffixUnknown
+	var closedICANN, closedPrivate bool
 	scanner := bufio.NewScanner(bytes.NewReader(content))
 	// Allow lines up to 64 KiB for long comment lines while staying bounded.
 	scanner.Buffer(make([]byte, 4096), 64*1024)
@@ -214,7 +195,29 @@ func parseRulesBytes(content []byte) (*Rules, error) {
 		if line == "" {
 			continue
 		}
-		if next, changed := detectPSLSection(line); changed {
+		if next, ended, changed := detectPSLSection(line); changed {
+			if ended == SuffixICANN {
+				if section != SuffixICANN {
+					return nil, &LoadError{
+						Category: ErrUnableToLoadPublicSuffixList,
+						Message:  "unexpected END ICANN DOMAINS marker without matching BEGIN",
+					}
+				}
+				closedICANN = true
+			} else if ended == SuffixPrivate {
+				if section != SuffixPrivate {
+					return nil, &LoadError{
+						Category: ErrUnableToLoadPublicSuffixList,
+						Message:  "unexpected END PRIVATE DOMAINS marker without matching BEGIN",
+					}
+				}
+				closedPrivate = true
+			} else if section != SuffixUnknown {
+				return nil, &LoadError{
+					Category: ErrUnableToLoadPublicSuffixList,
+					Message:  "nested or unclosed PSL section marker",
+				}
+			}
 			section = next
 			continue
 		}
@@ -259,25 +262,45 @@ func parseRulesBytes(content []byte) (*Rules, error) {
 			Err:      err,
 		}
 	}
+	if section != SuffixUnknown {
+		return nil, &LoadError{
+			Category: ErrUnableToLoadPublicSuffixList,
+			Message:  "truncated public suffix list: unclosed section at EOF",
+		}
+	}
+	if rules.icannCount+rules.privateCount == 0 {
+		return nil, &LoadError{
+			Category: ErrUnableToLoadPublicSuffixList,
+			Message:  "public suffix list contains no rules",
+		}
+	}
+	if cfg.requirePrivateSection {
+		if !closedICANN || rules.icannCount == 0 || !closedPrivate || rules.privateCount == 0 {
+			return nil, &LoadError{
+				Category: ErrUnableToLoadPublicSuffixList,
+				Message:  "incomplete public suffix list: both closed ICANN and PRIVATE sections with rules are required",
+			}
+		}
+	}
 
 	return rules, nil
 }
 
-func detectPSLSection(line string) (SuffixSection, bool) {
+func detectPSLSection(line string) (next SuffixSection, ended SuffixSection, changed bool) {
 	if !strings.HasPrefix(line, "// ===") {
-		return SuffixUnknown, false
+		return SuffixUnknown, SuffixUnknown, false
 	}
 	switch {
 	case strings.HasPrefix(line, "// ===BEGIN ICANN DOMAINS==="):
-		return SuffixICANN, true
+		return SuffixICANN, SuffixUnknown, true
 	case strings.HasPrefix(line, "// ===END ICANN DOMAINS==="):
-		return SuffixUnknown, true
+		return SuffixUnknown, SuffixICANN, true
 	case strings.HasPrefix(line, "// ===BEGIN PRIVATE DOMAINS==="):
-		return SuffixPrivate, true
+		return SuffixPrivate, SuffixUnknown, true
 	case strings.HasPrefix(line, "// ===END PRIVATE DOMAINS==="):
-		return SuffixUnknown, true
+		return SuffixUnknown, SuffixPrivate, true
 	default:
-		return SuffixUnknown, false
+		return SuffixUnknown, SuffixUnknown, false
 	}
 }
 
@@ -297,17 +320,22 @@ func insertPSLRule(root *trieNode, rawRule string) error {
 	}
 
 	// Canonicalize each label per PSL formal algorithm: lowercase ASCII Punycode via IDNA2008.
+	// Per the PSL format specification, wildcards ("*") are permitted only as the single
+	// leftmost label (index 0) and never in exception rules.
 	canonical := make([]string, len(parts))
 	for i, part := range parts {
 		if part == "" {
 			return invalidPSLRuleError(rawRule, nil)
 		}
 		if part == "*" {
-			if isException {
+			if isException || i != 0 {
 				return invalidPSLRuleError(rawRule, nil)
 			}
 			canonical[i] = "*"
 			continue
+		}
+		if strings.ContainsRune(part, '*') {
+			return invalidPSLRuleError(rawRule, nil)
 		}
 		info, err := idnaToASCII(part, IDNA2008)
 		if err != nil {
@@ -414,18 +442,25 @@ func (r *Rules) GetCookieDomainFor(d Domain) (ResolvedDomain, error) {
 	if err != nil {
 		return ResolvedDomain{}, err
 	}
+	var out ResolvedDomain
 	switch section {
 	case SuffixICANN:
-		return ResolvedDomainFromICANN(d, suffixLen)
+		out, err = ResolvedDomainFromICANN(d, suffixLen)
 	case SuffixPrivate:
-		return ResolvedDomainFromPrivate(d, suffixLen)
+		out, err = ResolvedDomainFromPrivate(d, suffixLen)
 	default:
-		return ResolvedDomainFromUnknown(d, suffixLen)
+		out, err = ResolvedDomainFromUnknown(d, suffixLen)
 	}
+	if err != nil {
+		return ResolvedDomain{}, err
+	}
+	return out.withOrigin(r, SuffixUnknown), nil
 }
 
 // GetICANNDomain resolves host strictly against the ICANN section of the PSL
-// (PHP: Rules::getICANNDomain).
+// (PHP: Rules::getICANNDomain). Do not use GetICANNDomain for cookie scoping or tenant
+// isolation on platforms listed in the PRIVATE section (such as github.io); use
+// GetCookieDomain instead.
 func (r *Rules) GetICANNDomain(host string) (ResolvedDomain, error) {
 	d, err := DomainFromIDNA2008(host)
 	if err != nil {
@@ -447,7 +482,11 @@ func (r *Rules) GetICANNDomainFor(d Domain) (ResolvedDomain, error) {
 	if section != SuffixICANN {
 		return ResolvedDomain{}, resolveMissingSuffix(d, SuffixICANN)
 	}
-	return ResolvedDomainFromICANN(d, suffixLen)
+	out, err := ResolvedDomainFromICANN(d, suffixLen)
+	if err != nil {
+		return ResolvedDomain{}, err
+	}
+	return out.withOrigin(r, SuffixICANN), nil
 }
 
 // GetPrivateDomain resolves host strictly against the PRIVATE section of the PSL
@@ -473,17 +512,33 @@ func (r *Rules) GetPrivateDomainFor(d Domain) (ResolvedDomain, error) {
 	if section != SuffixPrivate {
 		return ResolvedDomain{}, resolveMissingSuffix(d, SuffixPrivate)
 	}
-	return ResolvedDomainFromPrivate(d, suffixLen)
+	out, err := ResolvedDomainFromPrivate(d, suffixLen)
+	if err != nil {
+		return ResolvedDomain{}, err
+	}
+	return out.withOrigin(r, SuffixPrivate), nil
 }
 
 func ensureDomainValid(d Domain) error {
 	if d.IsNull() {
 		return resolveUnresolvable(d)
 	}
-	if !d.allowIPv4 && isIPv4(d.value) {
+	// Reject canonical and WHATWG browser IPv4 forms unconditionally at the resolver boundary,
+	// regardless of whether d came from DomainFrom* or RegisteredNameFrom*.
+	if isWHATWGIPv4(d.value) {
 		return syntaxUnsupportedType(d.value)
 	}
 	return nil
+}
+
+type pslMatch struct {
+	suffixLen   int
+	ruleLen     int
+	isException bool
+}
+
+func (m pslMatch) matched() bool {
+	return m.ruleLen > 0
 }
 
 func (r *Rules) resolveSuffix(d Domain, requested SuffixSection) (int, SuffixSection, error) {
@@ -498,25 +553,53 @@ func (r *Rules) resolveSuffix(d Domain, requested SuffixSection) (int, SuffixSec
 	if err != nil {
 		return 0, SuffixUnknown, err
 	}
+	if isWHATWGIPv4(asciiDomain.String()) {
+		return 0, SuffixUnknown, syntaxUnsupportedType(asciiDomain.String())
+	}
 	labels := asciiDomain.Labels()
 	if len(labels) == 0 {
 		return 0, SuffixUnknown, resolveUnresolvable(d)
 	}
 
-	icannLen := matchPSLTrie(r.icann, labels)
-	if icannLen < 1 {
-		// Implicit PSL rule #2: if no ICANN rules match, the prevailing rule is "*" (1-label unknown suffix).
-		return 1, SuffixUnknown, nil
-	}
+	icann := matchPSLTrie(r.icann, labels)
 	if requested == SuffixICANN {
-		return icannLen, SuffixICANN, nil
+		if !icann.matched() || icann.suffixLen < 1 {
+			return 1, SuffixUnknown, nil
+		}
+		return icann.suffixLen, SuffixICANN, nil
 	}
 
-	privateLen := matchPSLTrie(r.private, labels)
-	if privateLen > icannLen {
-		return privateLen, SuffixPrivate, nil
+	priv := matchPSLTrie(r.private, labels)
+	if !icann.matched() && !priv.matched() {
+		// Implicit PSL rule #2: if no rules match, the prevailing rule is "*" (1-label unknown suffix).
+		return 1, SuffixUnknown, nil
 	}
-	return icannLen, SuffixICANN, nil
+	if !icann.matched() {
+		if priv.suffixLen < 1 {
+			return 1, SuffixUnknown, nil
+		}
+		return priv.suffixLen, SuffixPrivate, nil
+	}
+	if !priv.matched() {
+		if icann.suffixLen < 1 {
+			return 1, SuffixUnknown, nil
+		}
+		return icann.suffixLen, SuffixICANN, nil
+	}
+
+	// Both sections matched: apply the Mozilla PSL Formal Algorithm across sections.
+	// 1. Any matching exception rule prevails over non-exception rules.
+	// 2. Otherwise, the rule with the most labels prevails.
+	if icann.isException && !priv.isException {
+		return icann.suffixLen, SuffixICANN, nil
+	}
+	if priv.isException && !icann.isException {
+		return priv.suffixLen, SuffixPrivate, nil
+	}
+	if priv.ruleLen > icann.ruleLen {
+		return priv.suffixLen, SuffixPrivate, nil
+	}
+	return icann.suffixLen, SuffixICANN, nil
 }
 
 // matchPSLTrie implements the Mozilla Public Suffix List Formal Algorithm over a trie:
@@ -524,9 +607,9 @@ func (r *Rules) resolveSuffix(d Domain, requested SuffixSection) (int, SuffixSec
 //     prevailing suffix length is (exception_rule_labels - 1).
 //   - Otherwise, the matching rule (exact or wildcard) with the greatest number of labels wins.
 //   - Intermediate trie nodes without isRule == true never match as a public suffix.
-func matchPSLTrie(root *trieNode, reversedLabels []string) int {
+func matchPSLTrie(root *trieNode, reversedLabels []string) pslMatch {
 	if root == nil || len(reversedLabels) == 0 {
-		return 0
+		return pslMatch{}
 	}
 
 	bestRule := 0
@@ -570,7 +653,10 @@ func matchPSLTrie(root *trieNode, reversedLabels []string) int {
 	walk(root, 0)
 
 	if bestException > 0 {
-		return bestException - 1
+		return pslMatch{suffixLen: bestException - 1, ruleLen: bestException, isException: true}
 	}
-	return bestRule
+	if bestRule > 0 {
+		return pslMatch{suffixLen: bestRule, ruleLen: bestRule, isException: false}
+	}
+	return pslMatch{}
 }

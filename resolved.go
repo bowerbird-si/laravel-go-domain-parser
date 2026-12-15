@@ -2,12 +2,20 @@ package domainparser
 
 // ResolvedDomain holds a domain together with its resolved public suffix, registrable domain,
 // second-level domain, and subdomain (PHP: Pdp\ResolvedDomain / Pdp\ResolvedDomainName).
+//
+// When created by a *Rules resolver (Resolve, GetCookieDomain, GetICANNDomain, GetPrivateDomain),
+// mutation methods (WithSubDomain, WithoutSubDomain, WithSecondLevelDomain, WithSuffix) re-resolve
+// the mutated hostname against the originating *Rules so a mutation cannot silently produce a bare
+// suffix or stale tenant boundary. Standalone values constructed directly via ResolvedDomainFrom*
+// carry no *Rules reference and should be resolved through *Rules before making security decisions.
 type ResolvedDomain struct {
 	domain            Domain
 	suffix            Suffix
 	registrableDomain Domain
 	secondLevelDomain Domain
 	subDomain         Domain
+	origin            *Rules
+	originPolicy      SuffixSection
 }
 
 // ResolvedDomainFromICANN builds a ResolvedDomain whose suffix comes from the PSL ICANN section
@@ -108,16 +116,17 @@ func newResolvedDomain(domain Domain, suffix Suffix) (ResolvedDomain, error) {
 	if err != nil {
 		return ResolvedDomain{}, err
 	}
-	sld, err := effective.Slice(suffixLen, &one)
+
+	// Second-level domain and subdomain slices are individual label sequences (not standalone
+	// hostnames), so numeric labels like "12345" in "12345.com" or IPv4-shaped subdomains like
+	// "1.1.1.1.cloudflare-dns.com" must remain valid, matching PHP's RegisteredName slicing.
+	labelBase := effective
+	labelBase.allowIPv4 = true
+	sld, err := labelBase.Slice(suffixLen, &one)
 	if err != nil {
 		return ResolvedDomain{}, err
 	}
-
-	// Subdomain allows IPv4-like label sequences (e.g. 1.1.1.1.cloudflare-dns.com),
-	// matching PHP's RegisteredName::fromIDNA2008($this->domain->value())->slice(...).
-	subBase := effective
-	subBase.allowIPv4 = true
-	sub, err := subBase.Slice(suffixLen+1, nil)
+	sub, err := labelBase.Slice(suffixLen+1, nil)
 	if err != nil {
 		return ResolvedDomain{}, err
 	}
@@ -166,6 +175,23 @@ func (r ResolvedDomain) IsNull() bool { return r.domain.IsNull() }
 // (PHP: ResolvedDomain::isAbsolute).
 func (r ResolvedDomain) IsAbsolute() bool { return r.domain.IsAbsolute() }
 
+func (r ResolvedDomain) withOrigin(rules *Rules, policy SuffixSection) ResolvedDomain {
+	r.origin = rules
+	r.originPolicy = policy
+	return r
+}
+
+func (r ResolvedDomain) reresolve(updated Domain) (ResolvedDomain, error) {
+	switch r.originPolicy {
+	case SuffixICANN:
+		return r.origin.GetICANNDomainFor(updated)
+	case SuffixPrivate:
+		return r.origin.GetPrivateDomainFor(updated)
+	default:
+		return r.origin.GetCookieDomainFor(updated)
+	}
+}
+
 // ToASCII converts the resolved domain and its suffix to ASCII (Punycode) form
 // (PHP: ResolvedDomain::toAscii).
 func (r ResolvedDomain) ToASCII() (ResolvedDomain, error) {
@@ -177,7 +203,11 @@ func (r ResolvedDomain) ToASCII() (ResolvedDomain, error) {
 	if err != nil {
 		return ResolvedDomain{}, err
 	}
-	return newResolvedDomain(d, s)
+	out, err := newResolvedDomain(d, s)
+	if err != nil {
+		return ResolvedDomain{}, err
+	}
+	return out.withOrigin(r.origin, r.originPolicy), nil
 }
 
 // ToUnicode converts the resolved domain and its suffix to Unicode form
@@ -189,7 +219,7 @@ func (r ResolvedDomain) ToUnicode() ResolvedDomain {
 	if err != nil {
 		return r
 	}
-	return res
+	return res.withOrigin(r.origin, r.originPolicy)
 }
 
 // WithRootLabel returns an absolute copy ending with "." (PHP: ResolvedDomain::withRootLabel).
@@ -198,16 +228,26 @@ func (r ResolvedDomain) WithRootLabel() (ResolvedDomain, error) {
 	if err != nil {
 		return ResolvedDomain{}, err
 	}
-	return newResolvedDomain(d, r.suffix)
+	out, err := newResolvedDomain(d, r.suffix)
+	if err != nil {
+		return ResolvedDomain{}, err
+	}
+	return out.withOrigin(r.origin, r.originPolicy), nil
 }
 
 // WithoutRootLabel returns a relative copy without a trailing "." (PHP: ResolvedDomain::withoutRootLabel).
 func (r ResolvedDomain) WithoutRootLabel() (ResolvedDomain, error) {
-	return newResolvedDomain(r.domain.WithoutRootLabel(), r.suffix)
+	out, err := newResolvedDomain(r.domain.WithoutRootLabel(), r.suffix)
+	if err != nil {
+		return ResolvedDomain{}, err
+	}
+	return out.withOrigin(r.origin, r.originPolicy), nil
 }
 
 // WithSuffix replaces the resolved domain's suffix with a typed Suffix
-// (PHP: ResolvedDomain::withSuffix).
+// (PHP: ResolvedDomain::withSuffix). If r originated from a *Rules resolver and suffix is non-null,
+// the mutated hostname is re-resolved against that *Rules so the resulting suffix classification
+// stays consistent with the active Public Suffix List.
 func (r ResolvedDomain) WithSuffix(suffix Suffix) (ResolvedDomain, error) {
 	base, err := r.domain.WithoutRootLabel().Slice(r.suffix.Count(), nil)
 	if err != nil {
@@ -223,11 +263,18 @@ func (r ResolvedDomain) WithSuffix(suffix Suffix) (ResolvedDomain, error) {
 			return ResolvedDomain{}, err
 		}
 	}
+	if r.origin != nil && !suffix.IsNull() {
+		return r.reresolve(updated)
+	}
 	normSuffix, err := suffix.Normalize(r.domain)
 	if err != nil {
 		return ResolvedDomain{}, err
 	}
-	return newResolvedDomain(updated, normSuffix)
+	out, err := newResolvedDomain(updated, normSuffix)
+	if err != nil {
+		return ResolvedDomain{}, err
+	}
+	return out.withOrigin(r.origin, r.originPolicy), nil
 }
 
 // WithSuffixString replaces the resolved domain's suffix with an unknown suffix parsed from s.
@@ -278,6 +325,9 @@ func (r ResolvedDomain) WithSubDomain(sub string) (ResolvedDomain, error) {
 			return ResolvedDomain{}, err
 		}
 	}
+	if r.origin != nil {
+		return r.reresolve(updated)
+	}
 	return newResolvedDomain(updated, r.suffix)
 }
 
@@ -297,6 +347,9 @@ func (r ResolvedDomain) WithoutSubDomain() (ResolvedDomain, error) {
 		if err != nil {
 			return ResolvedDomain{}, err
 		}
+	}
+	if r.origin != nil {
+		return r.reresolve(updated)
 	}
 	return newResolvedDomain(updated, r.suffix)
 }
@@ -344,6 +397,9 @@ func (r ResolvedDomain) WithSecondLevelDomain(label string) (ResolvedDomain, err
 		if err != nil {
 			return ResolvedDomain{}, err
 		}
+	}
+	if r.origin != nil {
+		return r.reresolve(updated)
 	}
 	return newResolvedDomain(updated, r.suffix)
 }

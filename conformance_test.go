@@ -210,6 +210,21 @@ func assertErrorMatches(t *testing.T, id string, err error, out fixtureOut) {
 			}
 		}
 	}
+	if out.IDNAErrors != nil {
+		var se *domainparser.SyntaxError
+		if !errors.As(err, &se) || se.IDNAInfo == nil {
+			t.Fatalf("case %s: expected *SyntaxError with IDNAInfo, got %T (%v)", id, err, err)
+		}
+		if se.IDNAInfo.Errors() != *out.IDNAErrors {
+			t.Errorf("case %s: IDNAInfo.Errors() = %d, want %d", id, se.IDNAInfo.Errors(), *out.IDNAErrors)
+		}
+		if len(se.IDNAInfo.ErrorList()) == 0 {
+			t.Errorf("case %s: expected non-empty IDNAInfo.ErrorList()", id)
+		}
+		if desc, ok := se.IDNAInfo.Error(*out.IDNAErrors); !ok || desc == "" {
+			t.Errorf("case %s: IDNAInfo.Error(%d) = (%q, %v), want non-empty description", id, *out.IDNAErrors, desc, ok)
+		}
+	}
 }
 
 func parseDomainByMode(mode string, val *string, allowIPv4 bool) (domainparser.Domain, error) {

@@ -1,8 +1,12 @@
 laravel-go-domain-parser
 Copyright (c) 2026 Bowerbird SI. MIT License (see LICENSE).
 
-This software reproduces the behaviour of, and includes code translated from, the following project.
-That code remains under the project's licence, whose notice follows.
+This software reproduces the behaviour of the MIT-licensed components of the following project
+(value objects, IDNA wrapper, IANA TLD list parsing, storage interfaces, and error taxonomy).
+The Public Suffix List trie in rules.go is an independent Go implementation written from the
+Mozilla Public Suffix List Formal Algorithm specification (see design/provenance.md); no code
+from registered-domain-libs or upstream Rules::addRule is included.
+The MIT notice for jeremykendall/php-domain-parser follows.
 
 --------------------------------------------------------------------------------
 jeremykendall/php-domain-parser 6.5.0
@@ -45,4 +49,5 @@ https://data.iana.org/TLD/tlds-alpha-by-domain.txt
 
 Published by the Internet Assigned Numbers Authority (IANA), a function of
 Public Technical Identifiers (PTI) / ICANN. Factual registry data of assigned
-top-level domains.
+top-level domains. See https://www.iana.org/domains/root/files and
+https://www.iana.org/help/licensing-terms.

@@ -126,7 +126,7 @@ func (b *laravelCacheBridge) Get(ctx context.Context, key string) ([]byte, bool,
 	if err != nil || raw == nil {
 		return nil, false, err
 	}
-	if int64(len(raw)) > b.maxBytes {
+	if int64(len(raw)) > b.maxBytes+128 {
 		return nil, true, domainparser.ErrListTooLarge
 	}
 	return raw, true, nil

@@ -161,3 +161,160 @@ func TestTopLevelDomainsStorageAndSecurityChecks(t *testing.T) {
 		t.Fatalf("expected ErrUnexpectedStatusCode, got %v", err)
 	}
 }
+
+type failingSetCache struct {
+	*memoryCache
+	failSet bool
+}
+
+func (c *failingSetCache) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	if c.failSet {
+		return errors.New("cache backend write refused")
+	}
+	return c.memoryCache.Set(ctx, key, value, ttl)
+}
+
+func TestStorageSecurityHardening(t *testing.T) {
+	const (
+		validPSL  = "// ===BEGIN ICANN DOMAINS===\ncom\nio\n// ===END ICANN DOMAINS===\n// ===BEGIN PRIVATE DOMAINS===\ngithub.io\n// ===END PRIVATE DOMAINS===\n"
+		altPSL    = "// ===BEGIN ICANN DOMAINS===\ncom\nio\n// ===END ICANN DOMAINS===\n// ===BEGIN PRIVATE DOMAINS===\ncorp.io\n// ===END PRIVATE DOMAINS===\n"
+		truncPSL  = "// ===BEGIN ICANN DOMAINS===\ncom\nio\n// ===END ICANN DOMAINS===\n"
+		validIANA = "# Version 2026121500, Last Updated Tue Dec 15 07:07:01 2026 UTC\nCOM\nIO\n"
+		emptyIANA = "# Version 2026121500, Last Updated Tue Dec 15 07:07:01 2026 UTC\n"
+	)
+
+	var (
+		pslBody  atomic.Value
+		ianaBody atomic.Value
+		hits     atomic.Int32
+		gate     = make(chan struct{})
+		waitGate atomic.Bool
+	)
+	pslBody.Store(validPSL)
+	ianaBody.Store(validIANA)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if waitGate.Load() {
+			<-gate
+		}
+		switch r.URL.Path {
+		case "/Policy/A":
+			_, _ = w.Write([]byte(pslBody.Load().(string)))
+		case "/policy/a":
+			_, _ = w.Write([]byte(altPSL))
+		case "/tlds.txt":
+			_, _ = w.Write([]byte(ianaBody.Load().(string)))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	cache := &failingSetCache{memoryCache: newMemoryCache()}
+	hmacKey := []byte("super-secret-cache-auth-key-32b!")
+
+	factory := domainparser.NewStorageFactory(
+		cache,
+		domainparser.WithAllowHTTP(true),
+		domainparser.WithCacheHMACKey(hmacKey),
+		domainparser.WithClientRequirePrivateSection(true),
+	)
+	pslStore := factory.CreatePublicSuffixListStorage("pdp:", time.Hour)
+	tldStore := factory.CreateTopLevelDomainListStorage("iana:", time.Hour)
+
+	// 1. Seed valid PSL and IANA snapshots into authenticated cache.
+	r1, err := pslStore.Get(ctx, srv.URL+"/Policy/A?v=1")
+	if err != nil || !r1.Resolve("tenant.github.io").Suffix().IsPrivate() {
+		t.Fatalf("initial PSL load failed: (%+v, %v)", r1, err)
+	}
+	t1, err := tldStore.Get(ctx, srv.URL+"/tlds.txt")
+	if err != nil || t1.Count() != 2 {
+		t.Fatalf("initial IANA load failed: (%+v, %v)", t1, err)
+	}
+
+	// 2. Case-sensitive URI paths do not collide in cache.
+	rAlt, err := pslStore.Get(ctx, srv.URL+"/policy/a?v=1")
+	if err != nil || !rAlt.Resolve("tenant.corp.io").Suffix().IsPrivate() {
+		t.Fatalf("case-distinct URI collided in cache: (%+v, %v)", rAlt, err)
+	}
+	if rAlt.Resolve("tenant.github.io").Suffix().IsPrivate() {
+		t.Fatal("case-distinct URI returned other policy's private suffix")
+	}
+
+	// 3. HTML, empty, and truncated (missing PRIVATE) PSL responses are rejected and preserve cached snapshot.
+	for _, bad := range []string{"<html>ok</html>", "", truncPSL} {
+		pslBody.Store(bad)
+		if _, err := pslStore.Refresh(ctx, srv.URL+"/Policy/A?v=1"); !errors.Is(err, domainparser.ErrUnableToLoadPublicSuffixList) {
+			t.Fatalf("expected ErrUnableToLoadPublicSuffixList for %q, got %v", bad, err)
+		}
+	}
+	// Cached valid snapshot is still intact!
+	pslBody.Store(validPSL)
+	stillGood, err := pslStore.Get(ctx, srv.URL+"/Policy/A?v=1")
+	if err != nil || !stillGood.Resolve("tenant.github.io").Suffix().IsPrivate() {
+		t.Fatalf("failed refresh corrupted cached valid PSL: (%+v, %v)", stillGood, err)
+	}
+
+	// 4. Empty-record IANA response is rejected and preserves cached valid TLD list.
+	ianaBody.Store(emptyIANA)
+	if _, err := tldStore.Refresh(ctx, srv.URL+"/tlds.txt"); !errors.Is(err, domainparser.ErrUnableToLoadTopLevelDomainList) {
+		t.Fatalf("expected ErrUnableToLoadTopLevelDomainList for empty IANA list, got %v", err)
+	}
+	ianaBody.Store(validIANA)
+	if stillTLDs, err := tldStore.Get(ctx, srv.URL+"/tlds.txt"); err != nil || stillTLDs.Count() != 2 {
+		t.Fatalf("failed IANA refresh corrupted cached list: (%+v, %v)", stillTLDs, err)
+	}
+
+	// 5. Tampered cache bytes (valid PSL grammar but forged MAC) are rejected and refetched.
+	beforeTamper := hits.Load()
+	cache.mu.Lock()
+	for k := range cache.data {
+		cache.data[k] = []byte(altPSL) // missing/invalid HMAC envelope
+	}
+	cache.mu.Unlock()
+	refetched, err := pslStore.Get(ctx, srv.URL+"/Policy/A?v=1")
+	if err != nil || !refetched.Resolve("tenant.github.io").Suffix().IsPrivate() {
+		t.Fatalf("tampered cache entry was not rejected/refetched: (%+v, %v)", refetched, err)
+	}
+	if hits.Load() <= beforeTamper {
+		t.Fatalf("expected HTTP refetch after HMAC tamper, hits stayed at %d", hits.Load())
+	}
+
+	// 6. Refresh surfaces cache write errors instead of swallowing them.
+	cache.failSet = true
+	if _, err := pslStore.Refresh(ctx, srv.URL+"/Policy/A?v=1"); err == nil {
+		t.Fatal("expected Refresh to return error when cache.Set fails")
+	}
+	cache.failSet = false
+
+	// 7. Concurrent cache misses for the same URI coalesce into a single HTTP request.
+	if err := pslStore.Delete(ctx, srv.URL+"/Policy/A?v=1"); err != nil {
+		t.Fatal(err)
+	}
+	beforeCoalesce := hits.Load()
+	waitGate.Store(true)
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := pslStore.Get(ctx, srv.URL+"/Policy/A?v=1")
+			errs <- err
+		}()
+	}
+	time.Sleep(25 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("coalesced Get error: %v", err)
+		}
+	}
+	if gotHits := hits.Load() - beforeCoalesce; gotHits != 1 {
+		t.Fatalf("expected 1 coalesced HTTP request, got %d", gotHits)
+	}
+}

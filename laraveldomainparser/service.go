@@ -1,6 +1,7 @@
 package laraveldomainparser
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,12 +18,13 @@ type Service struct {
 	rulesStore *domainparser.RulesStorage
 	tldsStore  *domainparser.TopLevelDomainsStorage
 
-	mu          sync.RWMutex
-	rules       *domainparser.Rules
-	rulesAt     time.Time
-	tlds        *domainparser.TopLevelDomains
-	tldsAt      time.Time
-	refreshLock sync.Mutex
+	mu               sync.RWMutex
+	rules            *domainparser.Rules
+	rulesAt          time.Time
+	tlds             *domainparser.TopLevelDomains
+	tldsAt           time.Time
+	rulesRefreshLock sync.Mutex
+	tldsRefreshLock  sync.Mutex
 }
 
 // NewService constructs a validated Service directly (useful in standalone tests or scripts).
@@ -30,11 +32,21 @@ func NewService(cfg Config) (*Service, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if len(cfg.CacheHMACKey) > 0 {
+		cfg.CacheHMACKey = bytes.Clone(cfg.CacheHMACKey)
+	}
 
 	clientOpts := []domainparser.ClientOption{
 		domainparser.WithHTTPTimeout(cfg.HTTPTimeout),
 		domainparser.WithClientMaxBytes(cfg.MaxListBytes),
 		domainparser.WithAllowHTTP(cfg.AllowHTTP),
+		domainparser.WithClientRequirePrivateSection(cfg.RequireCompletePSL),
+	}
+	if len(cfg.CacheHMACKey) > 0 {
+		clientOpts = append(clientOpts, domainparser.WithCacheHMACKey(cfg.CacheHMACKey))
+	}
+	if cfg.HTTPTransport != nil {
+		clientOpts = append(clientOpts, domainparser.WithHTTPTransport(cfg.HTTPTransport))
 	}
 	if cfg.HTTPClient != nil {
 		clientOpts = append(clientOpts, domainparser.WithHTTPClient(cfg.HTTPClient))
@@ -60,26 +72,36 @@ func NewService(cfg Config) (*Service, error) {
 
 // Config returns a copy of the service's validated configuration.
 func (s *Service) Config() Config {
-	return s.cfg
+	out := s.cfg
+	if len(out.CacheHMACKey) > 0 {
+		out.CacheHMACKey = bytes.Clone(out.CacheHMACKey)
+	}
+	return out
 }
 
 // Rules returns the active Public Suffix List, loading from local file, cache/HTTP storage,
-// or the bundled snapshot fallback according to Config.
+// or the bundled snapshot fallback according to Config. When an already-loaded snapshot expires
+// and reloading fails, the last-known-good snapshot is preserved rather than rolling back to
+// an older bundled copy.
 func (s *Service) Rules(ctx context.Context) (*domainparser.Rules, error) {
 	if cached := s.cachedRules(); cached != nil {
 		return cached, nil
 	}
 
-	s.refreshLock.Lock()
-	defer s.refreshLock.Unlock()
+	s.rulesRefreshLock.Lock()
+	defer s.rulesRefreshLock.Unlock()
 
 	if cached := s.cachedRules(); cached != nil {
 		return cached, nil
 	}
 
+	previous := s.lastRules()
 	rules, err := s.loadRules(ctx, false)
 	if err != nil {
-		if s.cfg.UseBundledFallback {
+		if previous != nil {
+			return previous, nil
+		}
+		if s.allowBundledFallback(s.cfg.PublicSuffixListPath) {
 			bundled, berr := domainparser.BundledRules()
 			if berr == nil {
 				s.storeRulesInMemory(bundled)
@@ -95,8 +117,8 @@ func (s *Service) Rules(ctx context.Context) (*domainparser.Rules, error) {
 // RefreshRules forces a fresh reload of the Public Suffix List from local disk or remote HTTP
 // and updates both the shared cache and in-memory snapshot only after parsing succeeds.
 func (s *Service) RefreshRules(ctx context.Context) (*domainparser.Rules, error) {
-	s.refreshLock.Lock()
-	defer s.refreshLock.Unlock()
+	s.rulesRefreshLock.Lock()
+	defer s.rulesRefreshLock.Unlock()
 
 	rules, err := s.loadRules(ctx, true)
 	if err != nil {
@@ -107,22 +129,28 @@ func (s *Service) RefreshRules(ctx context.Context) (*domainparser.Rules, error)
 }
 
 // TopLevelDomains returns the active IANA Root Zone TLD list, loading from local file,
-// cache/HTTP storage, or the bundled snapshot fallback according to Config.
+// cache/HTTP storage, or the bundled snapshot fallback according to Config. When an
+// already-loaded snapshot expires and reloading fails, the last-known-good snapshot is
+// preserved rather than rolling back to an older bundled copy.
 func (s *Service) TopLevelDomains(ctx context.Context) (*domainparser.TopLevelDomains, error) {
 	if cached := s.cachedTLDs(); cached != nil {
 		return cached, nil
 	}
 
-	s.refreshLock.Lock()
-	defer s.refreshLock.Unlock()
+	s.tldsRefreshLock.Lock()
+	defer s.tldsRefreshLock.Unlock()
 
 	if cached := s.cachedTLDs(); cached != nil {
 		return cached, nil
 	}
 
+	previous := s.lastTLDs()
 	tlds, err := s.loadTLDs(ctx, false)
 	if err != nil {
-		if s.cfg.UseBundledFallback {
+		if previous != nil {
+			return previous, nil
+		}
+		if s.allowBundledFallback(s.cfg.TopLevelDomainListPath) {
 			bundled, berr := domainparser.BundledTopLevelDomains()
 			if berr == nil {
 				s.storeTLDsInMemory(bundled)
@@ -138,8 +166,8 @@ func (s *Service) TopLevelDomains(ctx context.Context) (*domainparser.TopLevelDo
 // RefreshTopLevelDomains forces a fresh reload of the IANA TLD list and updates both
 // the shared cache and in-memory snapshot only after parsing succeeds.
 func (s *Service) RefreshTopLevelDomains(ctx context.Context) (*domainparser.TopLevelDomains, error) {
-	s.refreshLock.Lock()
-	defer s.refreshLock.Unlock()
+	s.tldsRefreshLock.Lock()
+	defer s.tldsRefreshLock.Unlock()
 
 	tlds, err := s.loadTLDs(ctx, true)
 	if err != nil {
@@ -163,8 +191,10 @@ func (s *Service) Refresh(ctx context.Context) error {
 
 // Forget removes both lists from the cache backend and clears the in-memory cache.
 func (s *Service) Forget(ctx context.Context) error {
-	s.refreshLock.Lock()
-	defer s.refreshLock.Unlock()
+	s.rulesRefreshLock.Lock()
+	defer s.rulesRefreshLock.Unlock()
+	s.tldsRefreshLock.Lock()
+	defer s.tldsRefreshLock.Unlock()
 
 	s.mu.Lock()
 	s.rules = nil
@@ -232,6 +262,25 @@ func (s *Service) GetIANADomain(ctx context.Context, host string) (domainparser.
 	return tlds.GetIANADomain(host)
 }
 
+func (s *Service) allowBundledFallback(localPath string) bool {
+	if localPath != "" {
+		return s.cfg.UseBundledFallbackForLocalPath
+	}
+	return s.cfg.UseBundledFallback
+}
+
+func (s *Service) lastRules() *domainparser.Rules {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.rules
+}
+
+func (s *Service) lastTLDs() *domainparser.TopLevelDomains {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.tlds
+}
+
 func (s *Service) cachedRules() *domainparser.Rules {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -272,7 +321,11 @@ func (s *Service) storeTLDsInMemory(tlds *domainparser.TopLevelDomains) {
 
 func (s *Service) loadRules(ctx context.Context, forceRefresh bool) (*domainparser.Rules, error) {
 	if s.cfg.PublicSuffixListPath != "" {
-		return domainparser.RulesFromFile(s.cfg.PublicSuffixListPath, domainparser.WithMaxListBytes(s.cfg.MaxListBytes))
+		return domainparser.RulesFromFile(
+			s.cfg.PublicSuffixListPath,
+			domainparser.WithMaxListBytes(s.cfg.MaxListBytes),
+			domainparser.WithRequirePrivateSection(s.cfg.RequireCompletePSL),
+		)
 	}
 	if forceRefresh {
 		return s.rulesStore.Refresh(ctx, s.cfg.PublicSuffixListURI)

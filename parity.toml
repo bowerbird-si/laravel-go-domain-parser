@@ -17,7 +17,7 @@ source = "github.com/bowerbird-si/laravel-rust-domain-parser@a1a80588f1fa1a5662e
 path = "testdata/conformance"
 
 [parity]
-level = "full"
+level = "core"
 verified = 2026-12-15
 
 # --- Domain and RegisteredName value objects ---
@@ -127,7 +127,7 @@ tests = [
 id = "domain.strict_validation"
 upstream = "Host length, STD3 ASCII rules, ACE validation, percent-encoding, and mixed-script checks"
 status = "diverged"
-reason = "This package enforces strict DNS wire bounds (253 ASCII bytes, 63 bytes per label, 127 labels), validates Punycode ACE labels on ASCII inputs, rejects percent-encoded ASCII bytes and non-STD3 punctuation, rejects bare absolute suffixes (such as com.), and rejects single-label cross-script homographs under the UTS #39 Highly Restrictive profile."
+reason = "This package enforces strict DNS wire bounds (253 ASCII bytes, 63 bytes per label, 127 labels), RFC 1035/STD3 LDH ASCII syntax, Punycode ACE validation, rejection of percent-encoded ASCII bytes, unconditional rejection of canonical and WHATWG browser IPv4 forms, rejection of bare absolute suffixes (such as com.), single-label cross-script homograph rejection (single script or Latin+CJK only), and re-resolution on ResolvedDomain mutations."
 tests = [
   "security_test.go::TestSecurityHostBoundsAndIsolation",
 ]
@@ -333,7 +333,7 @@ tests = [
 id = "rules.bounded_loading"
 upstream = "Size, rule-count, and transport bounds when loading PSL and IANA lists"
 status = "diverged"
-reason = "This package enforces default byte and entry caps when reading lists from strings, files, or HTTP responses, requires HTTPS by default, disables HTTP redirects, hashes cache keys with SHA-256, and redacts URI credentials and query strings in errors."
+reason = "This package enforces byte and raw entry caps on string, file, reader, and HTTP loaders, rejects empty, unclosed, or missing-PRIVATE PSL snapshots and empty IANA lists, opens local files non-blocking without following symlinks on Unix, requires HTTPS and 2xx responses without redirects, preserves case-sensitive URI paths and queries in SHA-256 cache keys with optional HMAC authentication, and redacts URI credentials and query strings across errors."
 tests = [
   "rules_test.go::TestRulesParseErrorsAndBounds",
   "tlds_test.go::TestTopLevelDomainsParsing",

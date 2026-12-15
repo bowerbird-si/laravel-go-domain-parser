@@ -50,6 +50,8 @@ func TestSecurityHostBoundsAndIsolation(t *testing.T) {
 		"a!b.example.com",
 		"a;b.example.com",
 		"a$b.example.com",
+		"foo_bar.com",
+		"ab--cd.com",
 		"-leading.example.com",
 		"trailing-.example.com",
 		"evil\x7f.example.com",
@@ -68,7 +70,14 @@ func TestSecurityHostBoundsAndIsolation(t *testing.T) {
 		"example.com..co.uk",       // empty interior label
 		".example.com",             // leading dot
 		"example.com..",            // double trailing dot
-		"127.0.0.1",                // IPv4
+		"127.0.0.1",                // canonical IPv4
+		"127.0.0.1.",               // trailing-dot IPv4
+		"127.1",                    // WHATWG shortened IPv4
+		"0177.0.0.1",               // WHATWG octal IPv4
+		"0x7f.0.0.1",               // WHATWG hex IPv4
+		"0x7f.0x",                  // WHATWG bare 0x IPv4
+		"2130706433",               // WHATWG 32-bit decimal IPv4
+		"foo.123",                  // WHATWG numeric final label
 		"192.168.0.1",              // IPv4
 		"[::1]",                    // IPv6
 		"example.com:443",          // port delimiter
@@ -115,6 +124,138 @@ func TestSecurityHostBoundsAndIsolation(t *testing.T) {
 	if meta.PublicSuffixList.Commit == "" || meta.PublicSuffixList.SHA256 == "" || meta.IANATLDs.Version == "" || meta.IANATLDs.SHA256 == "" {
 		t.Fatalf("incomplete bundled snapshot metadata: %+v", meta)
 	}
+
+	// 7. Numeric non-final labels remain valid DNS hosts (e.g. 12345.com, www.163.com),
+	//    while RegisteredName IPv4 values are still rejected unconditionally at resolver boundaries.
+	for _, validNumeric := range []string{"12345.com", "www.163.com"} {
+		res, err := rules.GetCookieDomain(validNumeric)
+		if err != nil || !res.Suffix().IsICANN() {
+			t.Errorf("numeric SLD host %q expected valid ICANN resolution, got (%+v, %v)", validNumeric, res, err)
+		}
+	}
+	regIP, err := domainparser.RegisteredNameFromIDNA2008("192.0.2.1")
+	if err != nil {
+		t.Fatalf("RegisteredNameFromIDNA2008(192.0.2.1) failed: %v", err)
+	}
+	if _, err := rules.GetCookieDomainFor(regIP); !errors.Is(err, domainparser.ErrSyntax) {
+		t.Errorf("GetCookieDomainFor(RegisteredName IPv4) expected ErrSyntax, got %v", err)
+	}
+	tlds, err := domainparser.BundledTopLevelDomains()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tlds.GetIANADomainFor(regIP); !errors.Is(err, domainparser.ErrSyntax) {
+		t.Errorf("GetIANADomainFor(RegisteredName IPv4) expected ErrSyntax, got %v", err)
+	}
+}
+
+func TestSecurityResolvedMutationsReResolve(t *testing.T) {
+	rules, err := domainparser.BundledRules()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutating example.io -> github.io must fail just like a fresh GetCookieDomain("github.io").
+	base, err := rules.GetCookieDomain("example.io")
+	if err != nil {
+		t.Fatalf("GetCookieDomain(example.io) failed: %v", err)
+	}
+	if mutated, err := base.WithSecondLevelDomain("github"); err == nil {
+		t.Fatalf("expected WithSecondLevelDomain(github) on example.io to fail as bare private suffix, got reg=%q suffix=%q",
+			mutated.RegistrableDomain().String(), mutated.Suffix().String())
+	} else if !errors.Is(err, domainparser.ErrUnableToResolve) {
+		t.Fatalf("expected ErrUnableToResolve, got %v", err)
+	}
+
+	// Mutating app.example.io -> app.github.io must update suffix to private github.io.
+	subBase, err := rules.GetCookieDomain("app.example.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutatedSub, err := subBase.WithSecondLevelDomain("github")
+	if err != nil {
+		t.Fatalf("WithSecondLevelDomain(github) on app.example.io failed: %v", err)
+	}
+	fresh, err := rules.GetCookieDomain("app.github.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mutatedSub.Suffix().String() != fresh.Suffix().String() ||
+		mutatedSub.Suffix().IsPrivate() != fresh.Suffix().IsPrivate() ||
+		mutatedSub.RegistrableDomain().String() != fresh.RegistrableDomain().String() ||
+		mutatedSub.SubDomain().String() != fresh.SubDomain().String() {
+		t.Fatalf("mutated app.github.io = (suffix=%q priv=%v reg=%q sub=%q), want fresh (%q, %v, %q, %q)",
+			mutatedSub.Suffix().String(), mutatedSub.Suffix().IsPrivate(), mutatedSub.RegistrableDomain().String(), mutatedSub.SubDomain().String(),
+			fresh.Suffix().String(), fresh.Suffix().IsPrivate(), fresh.RegistrableDomain().String(), fresh.SubDomain().String())
+	}
+
+	// Mutating suffix of example.com to github.io re-resolves as private suffix github.io.
+	comBase, err := rules.GetCookieDomain("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutatedSuffix, err := comBase.WithSuffixString("github.io")
+	if err != nil {
+		t.Fatalf("WithSuffixString(github.io) failed: %v", err)
+	}
+	if !mutatedSuffix.Suffix().IsPrivate() || mutatedSuffix.Suffix().String() != "github.io" || mutatedSuffix.RegistrableDomain().String() != "example.github.io" {
+		t.Fatalf("unexpected mutated suffix result: suffix=%q priv=%v reg=%q",
+			mutatedSuffix.Suffix().String(), mutatedSuffix.Suffix().IsPrivate(), mutatedSuffix.RegistrableDomain().String())
+	}
+
+	// Numeric SLD mutation (12345.com) and IPv4-shaped subdomain (192.0.2.1.example.com) succeed.
+	numMut, err := comBase.WithSecondLevelDomain("12345")
+	if err != nil || numMut.RegistrableDomain().String() != "12345.com" {
+		t.Fatalf("WithSecondLevelDomain(12345) = (%q, %v)", numMut.RegistrableDomain().String(), err)
+	}
+	ipSubMut, err := comBase.WithSubDomain("192.0.2.1")
+	if err != nil || ipSubMut.Domain().String() != "192.0.2.1.example.com" {
+		t.Fatalf("WithSubDomain(192.0.2.1) = (%q, %v)", ipSubMut.Domain().String(), err)
+	}
+}
+
+func TestSecurityIDNAHelpersAndErrorBounds(t *testing.T) {
+	// IDNAToASCII enforces STD3 LDH and DNS label bounds on ASCII inputs.
+	for _, bad := range []string{"foo_bar.com", "ab--cd.com", strings.Repeat("a", 64) + ".com", "-bad.com", "bad-.com"} {
+		if _, err := domainparser.IDNAToASCII(bad, domainparser.IDNA2008); !errors.Is(err, domainparser.ErrSyntax) {
+			t.Errorf("IDNAToASCII(%q) expected ErrSyntax, got %v", bad, err)
+		}
+	}
+
+	// IDNAToUnicode preserves uppercase ACE (matching PHP) and refuses to decode mixed-script homographs.
+	if info := domainparser.IDNAToUnicode("XN--FA-HIA.DE", domainparser.IDNA2008); info.Result() != "XN--FA-HIA.DE" {
+		t.Errorf("IDNAToUnicode(XN--FA-HIA.DE) = %q, want XN--FA-HIA.DE", info.Result())
+	}
+	if info := domainparser.IDNAToUnicode("xn--pypal-4ve.com", domainparser.IDNA2008); info.Result() != "xn--pypal-4ve.com" {
+		t.Errorf("IDNAToUnicode(mixed-script ACE) = %q, want unchanged ACE", info.Result())
+	}
+	huge := strings.Repeat("A", domainparser.MaxRawInputBytes+500)
+	if info := domainparser.IDNAToUnicode(huge, domainparser.IDNA2008); info.Result() != huge {
+		t.Errorf("IDNAToUnicode(oversized) modified oversized input instead of returning early")
+	}
+
+	// Oversized input errors stay constant-size and do not retain the full payload.
+	_, err := domainparser.DomainFromIDNA2008(strings.Repeat("x", 4096))
+	var se *domainparser.SyntaxError
+	if !errors.As(err, &se) {
+		t.Fatalf("expected *SyntaxError, got %v", err)
+	}
+	if len(se.Host) > 160 || len(se.Error()) > 300 {
+		t.Fatalf("oversized SyntaxError was not bounded: host len=%d msg len=%d", len(se.Host), len(se.Error()))
+	}
+
+	// Transitional (IDNA2003) vs non-transitional (IDNA2008) round-trip behavior.
+	a2008, err := domainparser.IDNAToASCII("www.faß.de", domainparser.IDNA2008)
+	if err != nil || a2008.Result() != "www.xn--fa-hia.de" || !a2008.IsTransitionalDifferent() {
+		t.Fatalf("IDNA2008 ToASCII(www.faß.de) = (%+v, %v)", a2008, err)
+	}
+	if u2008 := domainparser.IDNAToUnicode(a2008.Result(), domainparser.IDNA2008); u2008.Result() != "www.faß.de" {
+		t.Fatalf("IDNA2008 ToUnicode round-trip = %q, want www.faß.de", u2008.Result())
+	}
+	a2003, err := domainparser.IDNAToASCII("www.faß.de", domainparser.IDNA2003)
+	if err != nil || a2003.Result() != "www.fass.de" || !a2003.IsTransitionalDifferent() {
+		t.Fatalf("IDNA2003 ToASCII(www.faß.de) = (%+v, %v)", a2003, err)
+	}
 }
 
 func TestSecurityPSLFormalAlgorithmUnlistedIntermediateICANN(t *testing.T) {
@@ -147,19 +288,37 @@ func TestSecurityURIRedactionAndRedirectRefusal(t *testing.T) {
 	client := domainparser.NewRulesClient(domainparser.WithAllowHTTP(true))
 	ctx := context.Background()
 
-	// Redirects are disabled by default.
+	// Redirects are disabled by default, including when a caller supplies a custom *http.Client
+	// or custom http.RoundTripper via WithHTTPTransport.
 	if _, err := client.Get(ctx, srv.URL+"/redirect"); !errors.Is(err, domainparser.ErrUnavailableService) {
 		t.Fatalf("expected ErrUnavailableService on redirect, got %v", err)
 	}
+	customClient := domainparser.NewRulesClient(
+		domainparser.WithAllowHTTP(true),
+		domainparser.WithHTTPClient(&http.Client{}),
+	)
+	if _, err := customClient.Get(ctx, srv.URL+"/redirect"); !errors.Is(err, domainparser.ErrUnavailableService) {
+		t.Fatalf("expected custom *http.Client to refuse redirects, got %v", err)
+	}
+	transportClient := domainparser.NewRulesClient(
+		domainparser.WithAllowHTTP(true),
+		domainparser.WithHTTPTransport(srv.Client().Transport),
+	)
+	if _, err := transportClient.Get(ctx, srv.URL+"/redirect"); !errors.Is(err, domainparser.ErrUnavailableService) {
+		t.Fatalf("expected WithHTTPTransport client to refuse redirects, got %v", err)
+	}
 
-	// Credentials and query tokens are redacted from returned error text and LoadError.Source.
-	secretURL := strings.Replace(srv.URL, "http://", "http://user:supersecret@", 1) + "/fail?token=topsecret#frag"
+	// Credentials and query tokens are redacted from returned error text, LoadError.Source,
+	// AND nested wrapped transport errors (LoadError.Unwrap).
+	secretURL := strings.Replace(srv.URL, "http://", "http://user:supersecret@", 1) + "/redirect?token=topsecret#frag"
 	_, err := client.Get(ctx, secretURL)
 	if err == nil {
-		t.Fatal("expected error on 500 response")
+		t.Fatal("expected error on redirect response")
 	}
-	if strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), "topsecret") || strings.Contains(err.Error(), "frag") {
-		t.Fatalf("error leaked secret URI components: %v", err)
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if strings.Contains(cur.Error(), "supersecret") || strings.Contains(cur.Error(), "topsecret") || strings.Contains(cur.Error(), "frag") {
+			t.Fatalf("error chain leaked secret URI components: %v", cur)
+		}
 	}
 	var le *domainparser.LoadError
 	if errors.As(err, &le) {

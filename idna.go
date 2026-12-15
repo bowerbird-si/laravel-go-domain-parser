@@ -221,6 +221,89 @@ func isIPv4(s string) bool {
 	return err == nil && addr.Is4()
 }
 
+// isWHATWGIPv4 reports whether s matches a canonical IPv4 address or triggers the
+// WHATWG URL Standard "ends in a number" IPv4 host rule (such as 127.0.0.1, 127.0.0.1.,
+// 127.1, 0177.0.0.1, 0x7f.0.0.1, 0x7f.0x, 2130706433, or foo.123).
+// See https://url.spec.whatwg.org/#ends-in-a-number-checker and #ipv4-parser.
+func isWHATWGIPv4(s string) bool {
+	if s == "" {
+		return false
+	}
+	core := strings.TrimSuffix(s, ".")
+	if core == "" {
+		return false
+	}
+	if addr, err := netip.ParseAddr(core); err == nil && addr.Is4() {
+		return true
+	}
+	lastDot := strings.LastIndexByte(core, '.')
+	last := core
+	if lastDot >= 0 {
+		last = core[lastDot+1:]
+	}
+	if last == "" {
+		return false
+	}
+	if isAllASCIIDigits(last) {
+		return true
+	}
+	_, ok := parseWHATWGIPv4Number(last)
+	return ok
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseWHATWGIPv4Number(s string) (uint64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	radix := uint64(10)
+	digits := s
+	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		radix = 16
+		digits = s[2:]
+		if digits == "" {
+			return 0, true // WHATWG treats bare "0x" as 0
+		}
+	} else if len(s) >= 2 && s[0] == '0' {
+		radix = 8
+		digits = s[1:]
+	}
+	var val uint64
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		var d uint64
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint64(c - '0')
+		case radix == 16 && c >= 'a' && c <= 'f':
+			d = uint64(c-'a') + 10
+		case radix == 16 && c >= 'A' && c <= 'F':
+			d = uint64(c-'A') + 10
+		default:
+			return 0, false
+		}
+		if d >= radix {
+			return 0, false
+		}
+		if val > (1<<32-1-d)/radix {
+			return 0, false
+		}
+		val = val*radix + d
+	}
+	return val, true
+}
+
 // isValidASCIIHost validates pure ASCII hostnames against RFC 1035/3986 bounds.
 // It rejects empty labels (leading dot, consecutive dots), control characters,
 // labels > 63 bytes, > 127 non-root labels, and total host length > 253 (254 with trailing dot).
@@ -264,11 +347,15 @@ func isValidASCIILabel(label string) bool {
 	if len(label) == 0 || label[0] == '-' || label[len(label)-1] == '-' {
 		return false
 	}
+	// Reject "--" in positions 3-4 except for valid ACE "xn--" prefix.
+	if len(label) >= 4 && label[2] == '-' && label[3] == '-' && !strings.EqualFold(label[:4], "xn--") {
+		return false
+	}
 	for i := 0; i < len(label); i++ {
 		c := label[i]
 		switch {
 		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'):
-		case c == '-' || c == '_':
+		case c == '-':
 		default:
 			return false
 		}
@@ -416,32 +503,38 @@ func idnaToASCII(domain string, mode IDNAMode) (IDNAInfo, error) {
 	}
 	if !hasNonASCIIOrControl(decoded) {
 		lower := strings.ToLower(decoded)
-		if strings.ContainsRune(lower, 0x7f) {
-			return IDNAInfo{}, syntaxMalformed(domain)
+		if strings.ContainsRune(lower, 0x7f) || !isValidASCIIHost(lower) {
+			flags := classifyIDNAError(lower, nil)
+			return IDNAInfo{}, syntaxIDNA(lower, &IDNAInfo{result: lower, errors: flags}, nil)
 		}
 		if strings.Contains(lower, "xn--") {
 			profile := idna2008ASCIIProfile
+			uniProfile := idna2008UnicodeProfile
 			if mode == IDNA2003 {
 				profile = idna2003ASCIIProfile
+				uniProfile = idna2003UnicodeProfile
 			}
 			res, err := profile.ToASCII(lower)
 			if err != nil {
 				flags := classifyIDNAError(lower, err)
 				return IDNAInfo{}, syntaxIDNA(lower, &IDNAInfo{result: res, errors: flags}, err)
 			}
-			uni := idnaToUnicode(res, mode)
-			if !validateDomainScripts(uni.Result()) {
-				return IDNAInfo{}, syntaxIDNA(lower, &IDNAInfo{result: res, errors: IDNAErrorDisallowed}, nil)
+			lowerRes := strings.ToLower(res)
+			decodedUni, uErr := uniProfile.ToUnicode(lowerRes)
+			if uErr != nil || !utf8.ValidString(decodedUni) || hasURIDelimiter(decodedUni) || hasControlChar(decodedUni) || !validateDomainScripts(decodedUni) {
+				return IDNAInfo{}, syntaxIDNA(lower, &IDNAInfo{result: lowerRes, errors: IDNAErrorDisallowed}, uErr)
 			}
-			return IDNAInfo{result: strings.ToLower(res)}, nil
+			return IDNAInfo{result: lowerRes}, nil
 		}
 		return IDNAInfo{result: lower}, nil
 	}
 
 	profile := idna2008ASCIIProfile
+	uniProfile := idna2008UnicodeProfile
 	otherProfile := idna2003ASCIIProfile
 	if mode == IDNA2003 {
 		profile = idna2003ASCIIProfile
+		uniProfile = idna2003UnicodeProfile
 		otherProfile = idna2008ASCIIProfile
 	}
 	res, err := profile.ToASCII(decoded)
@@ -460,10 +553,10 @@ func idnaToASCII(domain string, mode IDNAMode) (IDNAInfo, error) {
 		return IDNAInfo{}, syntaxIDNA(decoded, info, nil)
 	}
 	lowerRes := strings.ToLower(res)
-	uniCheck := idnaToUnicode(lowerRes, mode)
-	if !validateDomainScripts(uniCheck.Result()) {
+	decodedUni, uErr := uniProfile.ToUnicode(lowerRes)
+	if uErr != nil || !utf8.ValidString(decodedUni) || hasURIDelimiter(decodedUni) || hasControlChar(decodedUni) || !validateDomainScripts(decodedUni) {
 		info := &IDNAInfo{result: lowerRes, errors: IDNAErrorDisallowed}
-		return IDNAInfo{}, syntaxIDNA(decoded, info, nil)
+		return IDNAInfo{}, syntaxIDNA(decoded, info, uErr)
 	}
 	otherRes, otherErr := otherProfile.ToASCII(decoded)
 	transDiff := otherErr != nil || strings.ToLower(otherRes) != lowerRes
@@ -471,22 +564,31 @@ func idnaToASCII(domain string, mode IDNAMode) (IDNAInfo, error) {
 }
 
 // idnaToUnicode mirrors PHP Idna::toUnicode: it never returns an error;
-// if conversion fails, it returns the input domain unchanged.
+// if conversion fails, exceeds MaxRawInputBytes, violates mixed-script policy, or fails
+// round-trip ASCII safety, it returns the input domain unchanged.
 func idnaToUnicode(domain string, mode IDNAMode) IDNAInfo {
-	if !strings.Contains(strings.ToLower(domain), "xn--") {
+	if len(domain) > MaxRawInputBytes {
+		return IDNAInfo{result: domain}
+	}
+	if !strings.Contains(domain, "xn--") {
 		return IDNAInfo{result: domain}
 	}
 	profile := idna2008UnicodeProfile
+	asciiProfile := idna2008ASCIIProfile
 	if mode == IDNA2003 {
 		profile = idna2003UnicodeProfile
+		asciiProfile = idna2003ASCIIProfile
 	}
 	res, err := profile.ToUnicode(domain)
 	if err != nil || !utf8.ValidString(res) {
 		return IDNAInfo{result: domain}
 	}
-	// Verify round-trip safety: if a decoded label contains a dot or URI delimiter or control char,
-	// refuse the decoded form and keep the safe ASCII representation.
-	if hasURIDelimiter(res) || hasControlChar(res) {
+	if hasURIDelimiter(res) || hasControlChar(res) || !validateDomainScripts(res) {
+		return IDNAInfo{result: domain}
+	}
+	// Verify round-trip safety: re-encoding must match the lowercased ASCII input.
+	roundTrip, err := asciiProfile.ToASCII(res)
+	if err != nil || !strings.EqualFold(roundTrip, domain) {
 		return IDNAInfo{result: domain}
 	}
 	return IDNAInfo{result: res}
@@ -502,31 +604,69 @@ func hasControlChar(s string) bool {
 }
 
 func classifyIDNAError(input string, err error) uint32 {
-	if err == nil {
-		return 0
-	}
-	msg := strings.ToLower(err.Error())
 	var flags uint32
-	switch {
-	case strings.Contains(msg, "bidi"):
-		flags |= IDNAErrorBidi
-	case strings.Contains(msg, "joiner") || strings.Contains(msg, "context"):
-		flags |= IDNAErrorContextJ
-	case strings.Contains(msg, "punycode"):
-		flags |= IDNAErrorPunycode
-	case strings.Contains(msg, "empty label"):
-		flags |= IDNAErrorEmptyLabel
-	case strings.Contains(msg, "hyphen"):
-		flags |= IDNAErrorLeadingHyphen | IDNAErrorTrailingHyphen
-	case strings.Contains(msg, "length") || strings.Contains(msg, "long"):
-		flags |= IDNAErrorLabelTooLong | IDNAErrorDomainNameTooLong
-	case strings.Contains(msg, "disallowed"):
-		flags |= IDNAErrorDisallowed
-	default:
-		flags |= IDNAErrorDisallowed
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		switch {
+		case strings.Contains(msg, "disallowed rune"):
+			flags |= IDNAErrorDisallowed
+		case strings.Contains(msg, "punycode"):
+			flags |= IDNAErrorPunycode
+		case strings.Contains(msg, "bidi"):
+			flags |= IDNAErrorBidi
+		case strings.Contains(msg, "joiner") || strings.Contains(msg, "context"):
+			flags |= IDNAErrorContextJ
+		}
 	}
-	if strings.HasPrefix(input, ".") || strings.Contains(input, "..") {
-		flags |= IDNAErrorEmptyLabel
+
+	if input == "" {
+		return flags | IDNAErrorEmptyLabel
+	}
+	core := strings.TrimSuffix(input, ".")
+	if core == "" {
+		return flags | IDNAErrorEmptyLabel
+	}
+	if len(core) > MaxDomainBytes {
+		flags |= IDNAErrorDomainNameTooLong
+	}
+	for _, lbl := range strings.Split(core, ".") {
+		if lbl == "" {
+			flags |= IDNAErrorEmptyLabel
+			continue
+		}
+		if len(lbl) > MaxLabelBytes {
+			flags |= IDNAErrorLabelTooLong
+		}
+		if strings.HasPrefix(lbl, "-") {
+			flags |= IDNAErrorLeadingHyphen
+		}
+		if strings.HasSuffix(lbl, "-") {
+			flags |= IDNAErrorTrailingHyphen
+		}
+		if len(lbl) >= 4 && lbl[2] == '-' && lbl[3] == '-' && !strings.EqualFold(lbl[:4], "xn--") {
+			flags |= IDNAErrorHyphen34
+		}
+		if r, _ := utf8.DecodeRuneInString(lbl); r != utf8.RuneError && (unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) || unicode.Is(unicode.Me, r)) {
+			flags |= IDNAErrorLeadingCombiningMark
+		}
+		if strings.ContainsRune(lbl, '\u200c') || strings.ContainsRune(lbl, '\u200d') {
+			flags |= IDNAErrorContextJ
+		}
+		if hasRTLRune(lbl) {
+			flags |= IDNAErrorBidi
+		}
+	}
+	if flags == 0 {
+		flags = IDNAErrorDisallowed
 	}
 	return flags
+}
+
+func hasRTLRune(s string) bool {
+	for _, r := range s {
+		if unicode.In(r, unicode.Hebrew, unicode.Arabic, unicode.Syriac, unicode.Thaana, unicode.Nko) {
+			return true
+		}
+	}
+	return false
 }
