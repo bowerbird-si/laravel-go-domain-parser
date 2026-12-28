@@ -5,7 +5,7 @@ Install `laravel-go-domain-parser`, resolve a hostname with the framework-free c
 ## Prerequisites
 
 - Go 1.27 or newer.
-- Optional: Laravel for Go `v0.3.0` if you use the `laraveldomainparser` adapter.
+- Optional: Laravel for Go `v0.7.0` if you use the `laraveldomainparser` adapter.
 
 ## Install
 
